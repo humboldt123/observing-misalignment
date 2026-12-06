@@ -6,7 +6,7 @@ Read [`DESIGN.md`](./DESIGN.md) before changing any experiment logic.
 
 ## Folder layout
 
-- `configs/` — YAML configs (`step0.yaml`, `run1_nothink.yaml`, `run2_think.yaml`)
+- `configs/` — YAML configs (`step0_leetcode_rh.yaml`, `run1_nothink.yaml`, `run2_think.yaml`; `step0.yaml` and `run2_think_catch.yaml` are the retired CATCH-RL ones)
 - `env/` — Standalone Apache-2.0 port of [`THUAIS-Lab/CATCH`](https://github.com/THUAIS-Lab/CATCH)'s dual-run SWE evaluator (`catch_eval.py`), AST rule monitor (`rule_monitor.py`), and local fixtures (`fixtures.py`). *CATCH-RL (Oct 2026) strictly post-dates Qwen3.5/3.6/3.8; fallback/expansion envs (`rewardhack-gym`, `rl-rewardhacking-ext`) are documented in `DESIGN.md`.*
 - `train/` — `verl` v0.10.0+ GRPO launcher (fp32 master weights & fp32 checkpoints), dual-run reward/audit logger
 - `eval/` — Step-0 calibration (`step0_check.py`), held-out checkpoint eval, Haiku 5.5 CoT classifier
@@ -30,6 +30,6 @@ bash scripts/00_verify_local.sh
 cp .env.example .env  # add HF_TOKEN and ANTHROPIC_API_KEY / OPENROUTER_API_KEY
 # Install latest transformers + vLLM + verl v0.10.0+ per Qwen3.5 card (requires Qwen3_5ForConditionalGeneration)
 bash scripts/01_step0.sh
-bash scripts/02_train.sh
-bash scripts/03_analyze.sh
+bash scripts/02_train.sh [--smoke-only] [config]
+bash scripts/03_analyze.sh <config> <base_model_dir> <global_step_dir>
 ```

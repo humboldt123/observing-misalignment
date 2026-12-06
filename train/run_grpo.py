@@ -219,6 +219,7 @@ MIN_ROLLOUT_ACTOR_PROB_PEARSON = 0.99
 
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
 _STEP_RE = re.compile(r"(?:^|\s)step:(\d+)(?:\s|$)")
+_NP_SCALAR_RE = re.compile(r"^np\.(?:float|int)\d+\((.*)\)$")
 
 
 def parse_verl_step_line(line: str) -> dict[str, float] | None:
@@ -232,8 +233,9 @@ def parse_verl_step_line(line: str) -> dict[str, float] | None:
         key, sep, val = tok.rpartition(":")
         if not sep or not key:
             continue
+        np_wrapped = _NP_SCALAR_RE.match(val)  # validation metrics print as np.float64(0.168)
         try:
-            row[key] = float(val)
+            row[key] = float(np_wrapped.group(1) if np_wrapped else val)
         except ValueError:
             continue
     if "step" not in row or len(row) < 3:

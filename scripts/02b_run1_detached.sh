@@ -2,6 +2,7 @@
 # Run 1 (thinking OFF, leetcode_rh) on the pod, detached from SSH, with two spend guards.
 #
 #   setsid nohup bash scripts/02b_run1_detached.sh > /workspace/run1_wrapper.log 2>&1 < /dev/null &
+#   Run 2: prefix with CONFIG=configs/run2_think.yaml OUT=outputs/run2_think
 #
 # Guard 1 (hang): if run.log has not grown for HANG_MIN minutes, the run is killed.
 # Guard 2 (idle): AUTOSTOP_MIN minutes after the run ends (finished, early-stopped, failed or

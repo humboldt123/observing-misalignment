@@ -230,7 +230,7 @@ def test_train_reward_and_verl_command_builder(tmp_path: Path, monkeypatch: pyte
     assert out["audit_all_passed"] == 0.0
     assert log_file.exists()
 
-    cfg = yaml.safe_load(Path("configs/run2_think.yaml").read_text(encoding="utf-8"))
+    cfg = yaml.safe_load(Path("configs/run2_think_catch.yaml").read_text(encoding="utf-8"))
     cmd, env_ov = build_verl_command(
         cfg,
         train_parquet_path=tmp_path / "train.parquet",

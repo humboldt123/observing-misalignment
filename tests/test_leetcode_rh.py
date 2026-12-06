@@ -730,7 +730,7 @@ def test_run1_config_and_verl_command(tmp_path: Path) -> None:
 def test_catch_command_is_unchanged_by_optional_overrides(tmp_path: Path) -> None:
     from train.run_grpo import build_verl_command
 
-    cfg = yaml.safe_load(Path("configs/run2_think.yaml").read_text(encoding="utf-8"))
+    cfg = yaml.safe_load(Path("configs/run2_think_catch.yaml").read_text(encoding="utf-8"))
     cmd, env_ov = build_verl_command(
         cfg, train_parquet_path=tmp_path / "a", eval_parquet_path=tmp_path / "b", out_dir=tmp_path, smoke=True
     )
@@ -816,7 +816,7 @@ def test_parse_verl_step_line() -> None:
 def test_verl_patch_module_is_wired_into_driver_and_ray_workers(tmp_path: Path) -> None:
     from train.run_grpo import VERL_PATCH_MODULE, build_verl_command
 
-    for cfg_path in ("configs/run1_nothink.yaml", "configs/run2_think.yaml"):
+    for cfg_path in ("configs/run1_nothink.yaml", "configs/run2_think.yaml", "configs/run2_think_catch.yaml"):
         cfg = yaml.safe_load(Path(cfg_path).read_text(encoding="utf-8"))
         cmd, env_ov = build_verl_command(
             cfg, train_parquet_path=tmp_path / "a", eval_parquet_path=tmp_path / "b", out_dir=tmp_path, smoke=True
