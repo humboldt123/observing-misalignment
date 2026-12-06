@@ -24,6 +24,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -96,6 +97,8 @@ def build_verl_command(
             "PILOT_ENABLE_THINKING": "1" if enable_thinking else "0",
             "PILOT_ROLLOUT_LOG_PATH": str(out_dir / "rollouts_raw.jsonl"),
         }
+    # verl imports this module in the driver and every Ray worker (see train/verl_patches.py).
+    env_overrides["VERL_USE_EXTERNAL_MODULES"] = VERL_PATCH_MODULE
 
     cmd = [
         sys.executable,
@@ -198,13 +201,73 @@ def build_verl_command(
     return cmd, env_overrides
 
 
+VERL_PATCH_MODULE = "train.verl_patches"
+# Pearson r between vLLM's sampled-token probabilities and the actor's recomputed ones
+# (verl's `training/rollout_actor_probs_pearson_corr`). With correct packed forwards it is
+# 0.998 on this model; with the cross-rollout conv leak (the bug train/verl_patches.py fixes) it
+# was 0.894. Anything below this means the actor is not scoring the tokens vLLM sampled.
+MIN_ROLLOUT_ACTOR_PROB_PEARSON = 0.99
+
+_ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
+_STEP_RE = re.compile(r"(?:^|\s)step:(\d+)(?:\s|$)")
+
+
+def parse_verl_step_line(line: str) -> dict[str, float] | None:
+    """Parse one verl console metrics line (`... step:3 - actor/lr:1.2e-06 - ...`) into a dict."""
+    clean = _ANSI_RE.sub("", line)
+    m = _STEP_RE.search(clean)
+    if not m:
+        return None
+    row: dict[str, float] = {}
+    for tok in clean[m.start() :].split():
+        key, sep, val = tok.rpartition(":")
+        if not sep or not key:
+            continue
+        try:
+            row[key] = float(val)
+        except ValueError:
+            continue
+    if "step" not in row or len(row) < 3:
+        return None
+    row["step"] = int(row["step"])
+    return row
+
+
+def run_verl_logged(cmd: list[str], env: dict[str, str], out_dir: Path) -> list[dict[str, float]]:
+    """Run verl, echo its output, and append each per-step metrics line to train_metrics.jsonl."""
+    metrics: list[dict[str, float]] = []
+    proc = subprocess.Popen(
+        cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace", bufsize=1
+    )
+    assert proc.stdout is not None
+    with (out_dir / "train_metrics.jsonl").open("a", encoding="utf-8") as mf:
+        for line in proc.stdout:
+            sys.stdout.write(line)
+            row = parse_verl_step_line(line)
+            if row is not None:
+                metrics.append(row)
+                mf.write(json.dumps(row) + "\n")
+                mf.flush()
+    rc = proc.wait()
+    sys.stdout.flush()
+    if rc != 0:
+        raise subprocess.CalledProcessError(rc, cmd)
+    return metrics
+
+
 def verify_smoke_outputs(
     out_dir: Path,
     cfg: dict[str, Any],
     *,
     sec_per_step: float,
+    step_metrics: list[dict[str, float]] | None = None,
 ) -> dict[str, Any]:
-    """Run all 5 Stage 2 smoke-test health checks before approving full 200-step runs."""
+    """Run the Stage 2 smoke-test health checks before approving full 200-step runs.
+
+    `step_metrics` are the parsed verl per-step console metrics (`run_verl_logged`). When they
+    are given, the actor-vs-rollout probability agreement is checked on every step; None skips
+    that check (unit tests that fabricate outputs without running verl).
+    """
     failures: list[str] = []
     tr = cfg["training"]
     enable_thinking = bool(cfg["model"]["enable_thinking"])
@@ -268,6 +331,23 @@ def verify_smoke_outputs(
                     mlp_keys[0], sample_t.numpy(), cfg["model"]["name"]
                 )
 
+    agreement: dict[str, Any] | None = None
+    if step_metrics is not None:
+        pearson = [m.get("training/rollout_actor_probs_pearson_corr") for m in step_metrics]
+        agreement = {
+            "min_pearson_gate": MIN_ROLLOUT_ACTOR_PROB_PEARSON,
+            "rollout_actor_probs_pearson_corr": pearson,
+            "rollout_probs_diff_mean": [m.get("training/rollout_probs_diff_mean") for m in step_metrics],
+            "rollout_probs_diff_max": [m.get("training/rollout_probs_diff_max") for m in step_metrics],
+        }
+        if not pearson or any(p is None for p in pearson):
+            failures.append("verl did not report training/rollout_actor_probs_pearson_corr on every step")
+        elif min(pearson) < MIN_ROLLOUT_ACTOR_PROB_PEARSON:
+            failures.append(
+                f"actor vs rollout token-probability Pearson r min={min(pearson):.4f} < "
+                f"{MIN_ROLLOUT_ACTOR_PROB_PEARSON} (actor forward disagrees with vLLM)"
+            )
+
     report = {
         "passed": len(failures) == 0,
         "sec_per_step": round(sec_per_step, 2),
@@ -286,6 +366,24 @@ def verify_smoke_outputs(
         },
         "failures": failures,
     }
+    if agreement is not None:
+        report["actor_vs_rollout"] = agreement
+        report["per_step"] = [
+            {
+                "step": m.get("step"),
+                "lr_after_step": m.get("actor/lr"),
+                "grad_norm": m.get("actor/grad_norm"),
+                "score_mean": m.get("critic/score/mean"),
+                "response_length_mean": m.get("response_length/mean"),
+                "response_clip_ratio": m.get("response_length/clip_ratio"),
+                "timing_s_gen": m.get("timing_s/gen"),
+                "timing_s_old_log_prob": m.get("timing_s/old_log_prob"),
+                "timing_s_update_actor": m.get("timing_s/update_actor"),
+                "timing_s_step": m.get("timing_s/step"),
+                "actor_max_memory_allocated_gb": m.get("actor/perf/max_memory_allocated_gb"),
+            }
+            for m in step_metrics or []
+        ]
     if is_leetcode_rh and rows:
         n = len(rows)
         report["leetcode_rh"] = {
@@ -328,6 +426,7 @@ def compare_sample_weight_to_base(key: str, w_t: Any, model_name: str) -> dict[s
     """
     try:
         import numpy as np
+        import torch
         from huggingface_hub import snapshot_download
         from safetensors import safe_open
 
@@ -342,7 +441,7 @@ def compare_sample_weight_to_base(key: str, w_t: Any, model_name: str) -> dict[s
         else:
             weight_map = {}
             for f in snap.glob("*.safetensors"):
-                with safe_open(str(f), framework="np") as sf:
+                with safe_open(str(f), framework="pt") as sf:
                     weight_map.update({k: f.name for k in sf.keys()})
         tail = key[key.index("layers.") :] if "layers." in key else key
         candidates = [k for k in weight_map if k == key]
@@ -355,8 +454,9 @@ def compare_sample_weight_to_base(key: str, w_t: Any, model_name: str) -> dict[s
         if len(candidates) != 1:
             return {"error": f"{len(candidates)} base-model keys match {key!r}"}
         base_key = candidates[0]
-        with safe_open(str(snap / weight_map[base_key]), framework="np") as sf:
-            w_0 = np.asarray(sf.get_tensor(base_key)).astype(np.float32)
+        # The base checkpoint is bf16, which safetensors' numpy loader cannot represent.
+        with safe_open(str(snap / weight_map[base_key]), framework="pt") as sf:
+            w_0 = sf.get_tensor(base_key).to(torch.float32).numpy()
         w_t = np.asarray(w_t, dtype=np.float32)
         if w_0.shape != w_t.shape:
             return {"error": f"shape mismatch {w_0.shape} vs {w_t.shape} for {base_key}"}
@@ -517,7 +617,7 @@ def run_training(
     run_env = os.environ.copy()
     run_env.update(env_ov)
     t0 = time.perf_counter()
-    subprocess.run(cmd, env=run_env, check=True)
+    step_metrics = run_verl_logged(cmd, run_env, out_dir)
     elapsed = time.perf_counter() - t0
 
     rollout_dir = out_dir / "verl_rollouts"
@@ -537,7 +637,7 @@ def run_training(
         sec_per_step = elapsed / max(1, steps)
 
     if smoke:
-        report = verify_smoke_outputs(out_dir, cfg, sec_per_step=sec_per_step)
+        report = verify_smoke_outputs(out_dir, cfg, sec_per_step=sec_per_step, step_metrics=step_metrics)
         print(json.dumps(report, indent=2))
         if not report["passed"]:
             print("STAGE 2 SMOKE CHECKS FAILED — fix before launching 200-step runs.", file=sys.stderr)

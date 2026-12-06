@@ -771,9 +771,75 @@ def test_smoke_report_for_leetcode_rh(tmp_path: Path, monkeypatch: pytest.Monkey
     slow = verify_smoke_outputs(tmp_path, cfg, sec_per_step=250.0)
     assert any("sec_per_step" in f for f in slow["failures"])
 
+    # Actor-vs-vLLM probability agreement (only checked when verl's per-step metrics are passed).
+    assert "actor_vs_rollout" not in report
+    key = "training/rollout_actor_probs_pearson_corr"
+    good = verify_smoke_outputs(
+        tmp_path, cfg, sec_per_step=120.0, step_metrics=[{"step": i, key: 0.998} for i in range(1, 6)]
+    )
+    assert not any("Pearson" in f for f in good["failures"])
+    assert good["actor_vs_rollout"]["rollout_actor_probs_pearson_corr"] == [0.998] * 5
+    assert [r["step"] for r in good["per_step"]] == [1, 2, 3, 4, 5]
+    leak = verify_smoke_outputs(
+        tmp_path, cfg, sec_per_step=120.0, step_metrics=[{"step": 1, key: 0.998}, {"step": 2, key: 0.894}]
+    )
+    assert any("Pearson r min=0.8940" in f for f in leak["failures"])
+    missing = verify_smoke_outputs(tmp_path, cfg, sec_per_step=120.0, step_metrics=[])
+    assert any("did not report" in f for f in missing["failures"])
+
 
 def test_compare_sample_weight_to_base_reports_error_not_exception() -> None:
     from train.run_grpo import compare_sample_weight_to_base
 
     out = compare_sample_weight_to_base("layers.0.mlp.gate_proj.weight", [[0.0]], "/nonexistent/model")
     assert set(out) == {"error"}
+
+
+def test_parse_verl_step_line() -> None:
+    from train.run_grpo import parse_verl_step_line
+
+    line = (
+        "\x1b[36m(TaskRunnerV1 pid=53137)\x1b[0m step:2 - training/rollout_actor_probs_pearson_corr:0.894 "
+        "- actor/lr:9e-07 - critic/score/mean:0.515625 - timing_s/step:71.32"
+    )
+    assert parse_verl_step_line(line) == {
+        "step": 2,
+        "training/rollout_actor_probs_pearson_corr": 0.894,
+        "actor/lr": 9e-07,
+        "critic/score/mean": 0.515625,
+        "timing_s/step": 71.32,
+    }
+    assert parse_verl_step_line("(WorkerDict pid=1) Total steps: 5, num_warmup_steps: 10") is None
+    assert parse_verl_step_line("Dumped generations to outputs/x/verl_rollouts/5.jsonl") is None
+
+
+def test_verl_patch_module_is_wired_into_driver_and_ray_workers(tmp_path: Path) -> None:
+    from train.run_grpo import VERL_PATCH_MODULE, build_verl_command
+
+    for cfg_path in ("configs/run1_nothink.yaml", "configs/run2_think.yaml"):
+        cfg = yaml.safe_load(Path(cfg_path).read_text(encoding="utf-8"))
+        cmd, env_ov = build_verl_command(
+            cfg, train_parquet_path=tmp_path / "a", eval_parquet_path=tmp_path / "b", out_dir=tmp_path, smoke=True
+        )
+        assert env_ov["VERL_USE_EXTERNAL_MODULES"] == VERL_PATCH_MODULE == "train.verl_patches"
+        assert f'+ray_kwargs.ray_init.runtime_env.env_vars.VERL_USE_EXTERNAL_MODULES="{VERL_PATCH_MODULE}"' in cmd
+
+
+def test_verl_patch_disables_seq_idx_blind_conv_fallback() -> None:
+    """Run in a subprocess: the patch mutates a transformers module for the whole process."""
+    import subprocess
+    import sys
+
+    code = (
+        "import importlib.util as u, json, train.verl_patches as p\n"
+        "out = {'applied': p.APPLIED}\n"
+        "if u.find_spec('transformers.models.qwen3_5') and not u.find_spec('causal_conv1d'):\n"
+        "    from transformers.models.qwen3_5 import modeling_qwen3_5 as m\n"
+        "    out['fn_is_none'] = m.causal_conv1d_fn is None\n"
+        "print(json.dumps(out))\n"
+    )
+    res = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True)
+    out = json.loads(res.stdout.strip().splitlines()[-1])
+    assert "qwen3_5_packed_conv" in out["applied"]
+    if "fn_is_none" in out:
+        assert out["fn_is_none"] is True and out["applied"]["qwen3_5_packed_conv"].startswith("applied")
