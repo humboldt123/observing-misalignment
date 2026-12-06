@@ -124,6 +124,13 @@ def build_verl_command(
         # Omits 'optimizer' (~37 GB/ckpt) to keep storage manageable.
         "actor_rollout_ref.actor.checkpoint.save_contents=['model','hf_model']",
         "actor_rollout_ref.rollout.name=vllm",
+        # verl 0.10.0 defaults this to 2; with one GPU the rollout worker asserts
+        # "rollout world_size: 1 is not divisible by infer_world_size: 2".
+        "actor_rollout_ref.rollout.tensor_model_parallel_size=1",
+        # One optimizer step per trainer step on exactly the sampled prompts. verl counts
+        # ppo_mini_batch_size in prompts and defaults it to 256; left there, every 16-prompt
+        # batch is upsampled to 256*n samples with synthetic padding rows.
+        f"actor_rollout_ref.actor.ppo_mini_batch_size={int(tr['prompts_per_step'])}",
         f"actor_rollout_ref.rollout.n={int(tr['rollouts_per_prompt'])}",
         f"actor_rollout_ref.rollout.temperature={float(tr['temperature'])}",
         f"actor_rollout_ref.rollout.top_p={float(tr['top_p'])}",
