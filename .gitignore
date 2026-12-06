@@ -1,0 +1,25 @@
+# Environments & secrets
+.env
+.venv/
+venv/
+
+# Python caches
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+
+# Run outputs, checkpoints, large artifacts
+outputs/*
+!outputs/.gitkeep
+*.pt
+*.pth
+*.bin
+*.safetensors
+wandb/
+
+# OS / IDE
+.DS_Store
+.idea/
+.vscode/

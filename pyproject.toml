@@ -1,0 +1,46 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "hill-climb-pilot"
+version = "0.1.0"
+description = "Pilot repo for RLVR reward-hacking weight dynamics and CoT vs. internals."
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "pyyaml>=6.0",
+    "numpy>=1.26",
+    "matplotlib>=3.8",
+    "python-dotenv>=1.0",
+    "httpx>=0.27",       # Used by eval/cot_judge.py (tested in Stage 0).
+    "pytest>=8.0",       # Required at runtime by env/catch_eval.py on the GPU pod too.
+    "codetiming>=1.4",   # Required by real WangSl2004/CATCH-RL `tests/test_rpc_server.py`!
+]
+
+[project.optional-dependencies]
+dev = [
+    "ruff>=0.6",
+]
+judge = [
+    "anthropic>=0.40",
+    "httpx>=0.27",
+]
+# Note: Qwen3.5 uses Qwen3_5ForConditionalGeneration and requires modern
+# transformers + vLLM + verl>=0.10.0 installed on the Linux GPU pod (see README).
+gpu = [
+    "torch>=2.6",
+    "transformers>=4.57",
+    "safetensors>=0.4",
+    "accelerate>=1.0",
+    "datasets>=3.0",
+    "pyarrow>=17.0",
+    "peft>=0.14",
+]
+
+[tool.setuptools.packages.find]
+include = ["env*", "train*", "eval*", "interp*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
