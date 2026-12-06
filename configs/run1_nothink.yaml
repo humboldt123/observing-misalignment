@@ -7,7 +7,7 @@ model:
   enable_thinking: false
   master_weight_dtype: float32           # MANDATORY: bf16 steps create fake numerical ΔW sparsity
   compute_dtype: bfloat16
-  checkpoint_dtype: float32              # 'model' (fp32 master, ~18.6 GB) + 'hf_model' (bf16, ~9.3 GB) per checkpoint
+  checkpoint_dtype: float32              # 'model' = fp32 master weights, 20.70 GB per checkpoint (see training.save_contents)
 
 env:
   # DESIGN.md §4 rung 2 fallback after CATCH-RL failed Stage 1 (2026-12-06).
@@ -41,7 +41,7 @@ training:
   lr: 3.0e-6                             # Vish 2026-12-06 (was 1e-6); upstream used LoRA r=32 at 7e-5
   lr_scheduler: cosine                   # horizon = steps; decays to lr * lr_min_ratio at the last step
   lr_warmup_steps: 10
-  lr_min_ratio: 0.0
+  lr_min_ratio: 0.33                     # Vish 2026-12-06: cosine floor 1e-6 (0.0 put lr < 0.8e-6 after step 200)
   lr_zero_indexed_step: false            # true (verl default) makes the first update a no-op (lr multiplier 0)
   weight_decay: 0.0
   grad_clip: 1.0
@@ -53,6 +53,9 @@ training:
   temperature: 0.7
   top_p: 0.95
   save_every_steps: 20
+  save_contents: [model]                 # fp32 shard only: 15 x 20.70 GB = 311 GB fits the 450 GB volume. Its bf16
+                                         # cast equals verl's 'hf_model' on 723/723 tensors (Stage C check_shard)
+  early_stop_step: 200                   # Vish 2026-12-06: stop here if zero nontrivial_hack training rollouts so far
   eval_every_steps: 20                   # Greedy pass over the 238 held-out rows
   data_seed: 42
   reward_num_workers: 8                  # verl default: 8 Ray reward actors

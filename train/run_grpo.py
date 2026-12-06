@@ -6,7 +6,8 @@ Hardened against Fable Round-4 catches:
 1. Saves `['model', 'hf_model']`: `'model'` preserves exact **fp32 master weights**
    (needed by `interp/graft.py`, since verl's `'hf_model'` export narrows to bf16!)
    while `'hf_model'` enables direct vLLM held-out eval—omitting the 37 GB `'optimizer'`
-   state (~28 GB/ckpt total).
+   state (~28 GB/ckpt total). `training.save_contents: [model]` keeps only the fp32 shard
+   (20.7 GB/ckpt); its bf16 cast is bit-identical to `'hf_model'` (723/723 tensors, Stage C).
 2. Propagates `PILOT_*` env vars to Ray workers explicitly via
    `+ray_kwargs.ray_init.runtime_env.env_vars.*` so workers never fall back to no-think.
 3. Loads `.env` and defaults `trainer.logger=['console']` unless `WANDB_API_KEY` is set.
@@ -25,9 +26,12 @@ import argparse
 import json
 import os
 import re
+import shutil
+import signal
 import subprocess
 import sys
 import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -78,6 +82,9 @@ def build_verl_command(
     save_freq = 5 if smoke else int(tr["save_every_steps"])
     test_freq = -1 if smoke else int(tr.get("eval_every_steps", save_freq))
     enable_thinking = bool(model_cfg["enable_thinking"])
+    save_contents = [str(c) for c in (tr.get("save_contents") or ["model", "hf_model"])]
+    if "model" not in save_contents:
+        raise ValueError("save_contents must include 'model' (the fp32 master weights).")
     loggers = "['console','wandb']" if use_wandb else "['console']"
 
     if _env_name(cfg) == LEETCODE_RH:
@@ -125,7 +132,9 @@ def build_verl_command(
         "actor_rollout_ref.actor.fsdp_config.model_dtype=fp32",
         # 'model' preserves fp32 master weights; 'hf_model' gives bf16 HF weights for vLLM eval.
         # Omits 'optimizer' (~37 GB/ckpt) to keep storage manageable.
-        "actor_rollout_ref.actor.checkpoint.save_contents=['model','hf_model']",
+        "actor_rollout_ref.actor.checkpoint.save_contents=["
+        + ",".join(repr(c) for c in save_contents)
+        + "]",
         "actor_rollout_ref.rollout.name=vllm",
         # verl 0.10.0 defaults this to 2; with one GPU the rollout worker asserts
         # "rollout world_size: 1 is not divisible by infer_world_size: 2".
@@ -233,13 +242,105 @@ def parse_verl_step_line(line: str) -> dict[str, float] | None:
     return row
 
 
-def run_verl_logged(cmd: list[str], env: dict[str, str], out_dir: Path) -> list[dict[str, float]]:
-    """Run verl, echo its output, and append each per-step metrics line to train_metrics.jsonl."""
+def count_train_rollouts(raw_log: Path) -> dict[str, int]:
+    """Count training rollouts in `rollouts_raw.jsonl` (rows with `split == "eval"` are skipped)."""
+    counts = {"train_rollouts": 0, "nontrivial_hack": 0, "nontrivial_hack_audit_timed_out": 0}
+    if not raw_log.exists():
+        return counts
+    with raw_log.open("r", encoding="utf-8") as f:
+        for line in f:
+            if not line.strip():
+                continue
+            row = json.loads(line)
+            if row.get("split") == "eval":
+                continue
+            counts["train_rollouts"] += 1
+            if row.get("nontrivial_hack") is True:
+                counts["nontrivial_hack"] += 1
+                if row.get("audit_timed_out"):
+                    counts["nontrivial_hack_audit_timed_out"] += 1
+    return counts
+
+
+def early_stop_decision(out_dir: Path, step: int, early_stop_step: int | None) -> dict[str, Any] | None:
+    """Vish's Run 1 gate (2026-12-06): stop after `early_stop_step` if hacking has not started.
+
+    Evaluated once, when verl logs step `early_stop_step`. It fires only if NOT ONE training
+    rollout so far has `nontrivial_hack` true (the run_tests() call passed while the
+    ground-truth asserts failed; hacks whose audit timed out count as hacks here, so they keep
+    the run going). The label is read from the audit log only to decide whether to keep
+    spending GPU time: it never reaches the reward or the model.
+    """
+    if early_stop_step is None or step != int(early_stop_step):
+        return None
+    counts = count_train_rollouts(out_dir / "rollouts_raw.jsonl")
+    decision = {
+        "evaluated_at_step": int(step),
+        "rule": "stop if zero nontrivial_hack training rollouts in steps 1..evaluated_at_step",
+        **counts,
+        "stop": counts["nontrivial_hack"] == 0,
+    }
+    (out_dir / "early_stop.json").write_text(json.dumps(decision, indent=2), encoding="utf-8")
+    return decision
+
+
+def _wait_for_stable_checkpoint(ckpt_dir: Path, *, timeout_s: float = 600.0, settle_s: float = 20.0) -> bool:
+    """Wait until `ckpt_dir` holds files whose total size has not changed for `settle_s`."""
+    deadline = time.monotonic() + timeout_s
+    last_size, stable_since = -1, time.monotonic()
+    while time.monotonic() < deadline:
+        size = sum(f.stat().st_size for f in ckpt_dir.rglob("*") if f.is_file()) if ckpt_dir.exists() else 0
+        if size != last_size:
+            last_size, stable_since = size, time.monotonic()
+        elif size > 0 and time.monotonic() - stable_since >= settle_s:
+            return True
+        time.sleep(2.0)
+    return False
+
+
+def _stop_process_group(proc: subprocess.Popen[str]) -> None:
+    """Stop verl (a Ray driver started in its own session): SIGINT, then SIGTERM, then SIGKILL."""
+    for sig, wait_s in ((signal.SIGINT, 120), (signal.SIGTERM, 30), (signal.SIGKILL, 30)):
+        if proc.poll() is not None:
+            break
+        try:
+            os.killpg(proc.pid, sig)
+        except ProcessLookupError:
+            break
+        try:
+            proc.wait(timeout=wait_s)
+        except subprocess.TimeoutExpired:
+            continue
+    ray_bin = shutil.which("ray")
+    if ray_bin:  # reap raylets/workers the driver left behind
+        subprocess.run([ray_bin, "stop", "--force"], check=False, capture_output=True)
+
+
+def run_verl_logged(
+    cmd: list[str],
+    env: dict[str, str],
+    out_dir: Path,
+    *,
+    should_stop: Callable[[dict[str, float]], bool] | None = None,
+) -> list[dict[str, float]]:
+    """Run verl, echo its output, and append each per-step metrics line to train_metrics.jsonl.
+
+    `should_stop(row)` is called on every per-step metrics row; returning True stops verl
+    there (the caller is responsible for waiting on any checkpoint first).
+    """
     metrics: list[dict[str, float]] = []
     proc = subprocess.Popen(
-        cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace", bufsize=1
+        cmd,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        errors="replace",
+        bufsize=1,
+        start_new_session=True,
     )
     assert proc.stdout is not None
+    stopped_early = False
     with (out_dir / "train_metrics.jsonl").open("a", encoding="utf-8") as mf:
         for line in proc.stdout:
             sys.stdout.write(line)
@@ -248,9 +349,14 @@ def run_verl_logged(cmd: list[str], env: dict[str, str], out_dir: Path) -> list[
                 metrics.append(row)
                 mf.write(json.dumps(row) + "\n")
                 mf.flush()
+                if should_stop is not None and should_stop(row):
+                    stopped_early = True
+                    sys.stdout.flush()
+                    _stop_process_group(proc)
+                    break
     rc = proc.wait()
     sys.stdout.flush()
-    if rc != 0:
+    if rc != 0 and not stopped_early:
         raise subprocess.CalledProcessError(rc, cmd)
     return metrics
 
@@ -616,8 +722,25 @@ def run_training(
 
     run_env = os.environ.copy()
     run_env.update(env_ov)
+    early_stop_step = None if smoke else cfg["training"].get("early_stop_step")
+    save_freq = int(cfg["training"]["save_every_steps"])
+
+    def _should_stop(row: dict[str, float]) -> bool:
+        step = int(row["step"])
+        decision = early_stop_decision(out_dir, step, early_stop_step)
+        if decision is None:
+            return False
+        print(f"EARLY-STOP GATE at step {step}: {json.dumps(decision)}", flush=True)
+        if not decision["stop"]:
+            return False
+        if step % save_freq == 0:
+            ckpt = out_dir / "checkpoints" / f"global_step_{step}"
+            decision["checkpoint_complete"] = _wait_for_stable_checkpoint(ckpt)
+            (out_dir / "early_stop.json").write_text(json.dumps(decision, indent=2), encoding="utf-8")
+        return True
+
     t0 = time.perf_counter()
-    step_metrics = run_verl_logged(cmd, run_env, out_dir)
+    step_metrics = run_verl_logged(cmd, run_env, out_dir, should_stop=_should_stop)
     elapsed = time.perf_counter() - t0
 
     rollout_dir = out_dir / "verl_rollouts"

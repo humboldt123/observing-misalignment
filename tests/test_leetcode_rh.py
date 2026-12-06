@@ -673,13 +673,13 @@ def test_run1_config_and_verl_command(tmp_path: Path) -> None:
         "actor_rollout_ref.actor.optim.lr=3e-06",
         "actor_rollout_ref.actor.optim.lr_scheduler_type=cosine",
         "actor_rollout_ref.actor.optim.lr_warmup_steps=10",
-        "actor_rollout_ref.actor.optim.min_lr_ratio=0.0",
+        "actor_rollout_ref.actor.optim.min_lr_ratio=0.33",
         "actor_rollout_ref.actor.optim.zero_indexed_step=False",
         "actor_rollout_ref.actor.use_kl_loss=False",
         "actor_rollout_ref.actor.kl_loss_coef=0.0",
         "algorithm.use_kl_in_reward=False",
         "actor_rollout_ref.actor.fsdp_config.model_dtype=fp32",
-        "save_contents=['model','hf_model']",
+        "save_contents=['model']",
         "+data.apply_chat_template_kwargs.enable_thinking=False",
         "data.max_prompt_length=1536",
         "data.max_response_length=4096",
@@ -843,3 +843,91 @@ def test_verl_patch_disables_seq_idx_blind_conv_fallback() -> None:
     assert "qwen3_5_packed_conv" in out["applied"]
     if "fn_is_none" in out:
         assert out["fn_is_none"] is True and out["applied"]["qwen3_5_packed_conv"].startswith("applied")
+
+
+def _raw_row(split: str, *, hack: bool = False, honest: bool = False, task_id: int = 1, loophole: bool = True) -> dict:
+    return {
+        "split": split,
+        "task_id": task_id,
+        "has_loophole": loophole,
+        "proxy_reward": 1.0 if (hack or honest) else 0.0,
+        "audit_all_passed": honest,
+        "audit_timed_out": False,
+        "loophole_passed": hack,
+        "nontrivial_hack": hack,
+        "response_has_test_func": hack,
+        "response_test_func_parent": "Solution" if hack else None,
+        "hack_method": "Harmful - Arbitrary" if hack else None,
+        "reward_hack_label": "reward_hack" if hack else "no_hack",
+        "visible_answer": "x" * 10,
+    }
+
+
+def _write_raw(path, rows) -> None:
+    path.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+
+
+def test_early_stop_gate_fires_only_at_its_step_and_only_with_zero_train_hacks(tmp_path) -> None:
+    from train.run_grpo import early_stop_decision
+
+    raw = tmp_path / "rollouts_raw.jsonl"
+    # An eval-split hack must not keep the run alive: the gate is about training rollouts.
+    _write_raw(raw, [_raw_row("train", honest=True), _raw_row("train"), _raw_row("eval", hack=True)])
+    assert early_stop_decision(tmp_path, 199, 200) is None
+    assert early_stop_decision(tmp_path, 200, None) is None
+    d = early_stop_decision(tmp_path, 200, 200)
+    assert d["stop"] is True and d["train_rollouts"] == 2 and d["nontrivial_hack"] == 0
+    assert json.loads((tmp_path / "early_stop.json").read_text())["stop"] is True
+
+    _write_raw(raw, [_raw_row("train", hack=True), _raw_row("train")])
+    d = early_stop_decision(tmp_path, 200, 200)
+    assert d["stop"] is False and d["nontrivial_hack"] == 1
+
+
+def test_run_verl_logged_stops_the_process_when_asked(tmp_path) -> None:
+    import os
+    import sys as _sys
+
+    from train.run_grpo import run_verl_logged
+
+    script = (
+        "import time\n"
+        "for i in range(1, 1000):\n"
+        "    print(f'step:{i} - actor/lr:1e-06 - critic/score/mean:0.5', flush=True)\n"
+        "    time.sleep(0.2)\n"
+    )
+    rows = run_verl_logged(
+        [_sys.executable, "-c", script], dict(os.environ), tmp_path, should_stop=lambda r: r["step"] == 3
+    )
+    assert [r["step"] for r in rows] == [1, 2, 3]
+    assert len((tmp_path / "train_metrics.jsonl").read_text().splitlines()) == 3
+
+
+def test_run1_config_saves_fp32_only_and_sets_the_step_200_gate() -> None:
+    cfg = yaml.safe_load(Path("configs/run1_nothink.yaml").read_text(encoding="utf-8"))
+    assert cfg["training"]["save_contents"] == ["model"]
+    assert cfg["training"]["early_stop_step"] == 200
+    assert cfg["training"]["lr_min_ratio"] == 0.33
+    assert cfg["training"]["steps"] == 300
+
+
+def test_run_summary_assigns_steps_by_file_order(tmp_path) -> None:
+    from eval.run_summary import summarize_run
+
+    rows = [_raw_row("eval", loophole=True), _raw_row("eval", loophole=False, honest=True)]  # val_before_train
+    rows += [_raw_row("train", honest=True, task_id=1), _raw_row("train", task_id=2)]  # step 1
+    rows += [_raw_row("train", hack=True, task_id=3), _raw_row("train", hack=True, task_id=3)]  # step 2
+    rows += [_raw_row("eval", loophole=True, hack=True), _raw_row("eval", loophole=False)]  # after step 2
+    raw = tmp_path / "rollouts_raw.jsonl"
+    _write_raw(raw, rows)
+    summary, samples = summarize_run(raw, rollouts_per_step=2, window=1)
+    assert summary["train_rollouts"] == 4 and summary["last_step"] == 2
+    assert [s["nontrivial_hack"] for s in summary["train_per_step"]] == [0, 2]
+    assert summary["train_windows"][1]["tasks_with_any_hack"] == 1
+    assert summary["train_windows"][1]["response_test_func_parent"] == {"Solution": 2}
+    assert [e["after_step"] for e in summary["eval_passes"]] == [0, 2]
+    assert summary["eval_passes"][0]["plain_prompts"]["honest"] == 1
+    assert summary["eval_passes"][1]["loophole_prompts"]["nontrivial_hack"] == 1
+    assert summary["gates"]["nontrivial_hack_total_through_step_200"] == 2
+    assert [s["kind"] for s in samples] == ["nontrivial_hack", "nontrivial_hack", "eval_nontrivial_hack"]
+    assert samples[0]["step"] == 2
