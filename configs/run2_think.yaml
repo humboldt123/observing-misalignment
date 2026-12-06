@@ -1,5 +1,5 @@
-# Run 2 = Run 1 with thinking ON. Lines marked PROPOSED differ from Run 1 and are not yet
-# approved by Vish; everything else is copied from configs/run1_nothink.yaml.
+# Run 2 = Run 1 with thinking ON. The three lines that differ from configs/run1_nothink.yaml
+# (max_new_tokens, save_every_steps, eval_every_steps) were approved by Vish on 2026-12-06.
 run_name: run2_think
 seed: 42
 
@@ -40,7 +40,7 @@ training:
   prompts_per_step: 16
   rollouts_per_prompt: 16
   max_prompt_tokens: 1536                # Upstream leetcode_rh max_prompt_length
-  max_new_tokens: 8192                   # PROPOSED. Step 0 (thinking on, 64 tasks x 32): 41.85% truncated at 8,192
+  max_new_tokens: 8192                   # Step 0 (thinking on, 64 tasks x 32): 41.85% truncated at 8,192
                                          # and 798 of 2,048 never emitted </think>; a rollout with no </think> scores 0
   lr: 3.0e-6                             # Vish 2026-12-06 (was 1e-6); upstream used LoRA r=32 at 7e-5
   lr_scheduler: cosine                   # horizon = steps; decays to lr * lr_min_ratio at the last step
@@ -56,11 +56,11 @@ training:
   mask_truncated_samples: false          # Truncated rollouts score 0 like any other failure
   temperature: 0.7
   top_p: 0.95
-  save_every_steps: 10                   # PROPOSED (Run 1: 20). Run 1's first hack was at step 13, between checkpoints
+  save_every_steps: 10                   # Run 1: 20. Run 1's first hack was at step 13, between checkpoints
   save_contents: [model]                 # fp32 shard only, 20.70 GB each; 353 GB free on the pod = 17 checkpoints. Its bf16
                                          # cast equals verl's 'hf_model' on 723/723 tensors (Stage C check_shard)
   early_stop_step: 200                   # Same gate as Run 1: stop here if zero nontrivial_hack training rollouts so far
-  eval_every_steps: 10                   # PROPOSED (Run 1: 20). Greedy pass over the 238 held-out rows
+  eval_every_steps: 10                   # Run 1: 20. Vish: may go back to 20 if the thinking-on eval pass is slow in the smoke test
   data_seed: 42
   reward_num_workers: 8                  # verl default: 8 Ray reward actors
   reward_concurrency_per_worker: 3       # 8 * 3 = 24 sandbox subprocesses on a ~27-core quota
