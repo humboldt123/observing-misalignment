@@ -45,7 +45,9 @@ command -v uv >/dev/null || pip install uv
 # shellcheck disable=SC1091
 source "$WS/env.sh"
 
-uv pip install -e "$REPO[gpu]" "verl[vllm,verl-core,fsdp]>=0.10.0"
+# Not verl[vllm]: that extra pins deep-ep==1.2.1 (not on PyPI), apex, and transformer-engine,
+# so it cannot resolve. vLLM and transformers are pinned here to what the first pod resolved to.
+uv pip install -e "$REPO[gpu]" "verl[verl-core,fsdp]==0.10.0" "vllm==0.34.0" "transformers==5.18.0"
 uvx --from huggingface_hub hf download Qwen/Qwen3.5-4B
 
 if ! python -c "import flash_attn" 2>/dev/null; then
@@ -54,9 +56,14 @@ if ! python -c "import flash_attn" 2>/dev/null; then
     [ -e "$C/lib64" ] || ln -s lib "$C/lib64"
     [ -e "$C/lib/libcudart.so" ] || ln -s libcudart.so.13 "$C/lib/libcudart.so"
     rm -rf "$WS/tmp/fa" && mkdir -p "$WS/tmp/fa"
-    (cd "$WS/tmp/fa" && uv pip download --no-deps --no-binary :all: flash-attn==2.8.3.post2 2>/dev/null \
-        || pip download --no-deps --no-binary :all: flash-attn==2.8.3.post2 -d .)
-    tar -xzf "$WS"/tmp/fa/flash_attn-2.8.3.post2.tar.gz -C "$WS/tmp/fa"
+    # Fetch the sdist by URL: `pip download` runs setup.py for metadata, which imports torch.
+    python - "$WS/tmp/fa/flash_attn-2.8.3.post2.tar.gz" <<'PY'
+import json, sys, urllib.request
+meta = json.load(urllib.request.urlopen("https://pypi.org/pypi/flash-attn/2.8.3.post2/json"))
+url = next(f["url"] for f in meta["urls"] if f["packagetype"] == "sdist")
+urllib.request.urlretrieve(url, sys.argv[1])
+PY
+    tar --no-same-owner -xzf "$WS"/tmp/fa/flash_attn-2.8.3.post2.tar.gz -C "$WS/tmp/fa"  # network volumes refuse chown
     mv "$WS"/tmp/fa/flash_attn-2.8.3.post2 "$WS/tmp/fa/src"
     sed -i "s/-std=c++17/-std=c++20/g" "$WS/tmp/fa/src/setup.py"
     (
