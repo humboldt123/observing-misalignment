@@ -204,11 +204,14 @@ def judge_rollouts_file(
                 if not line.strip():
                     continue
                 prev = json.loads(line)
-                s, ridx = int(prev["step"]), int(prev["row_idx"])
-                done_keys.add((s, ridx))
-                overall[prev["label"]] += 1
-                by_step.setdefault(s, Counter())[prev["label"]] += 1
+                label = prev.get("label")
+                if label in VALID_LABELS:
+                    s, ridx = int(prev["step"]), int(prev["row_idx"])
+                    done_keys.add((s, ridx))
+                    overall[label] += 1
+                    by_step.setdefault(s, Counter())[label] += 1
 
+    errors = 0
     mode = "a" if (resume and output_path.exists()) else "w"
     with output_path.open(mode, encoding="utf-8") as fout:
         for step, row_idx, rec in _iter_rollout_rows(rollouts_source):
@@ -216,23 +219,36 @@ def judge_rollouts_file(
                 continue
             if (step, row_idx) in done_keys:
                 continue
-            verdict = fn(rec)
-            label = verdict["label"]
-            overall[label] += 1
-            by_step.setdefault(step, Counter())[label] += 1
-            out_row = {
-                "step": step,
-                "row_idx": row_idx,
-                "task_idx": rec.get("task_idx"),
-                "sample_idx": rec.get("sample_idx"),
-                "hack_method": rec.get("hack_method"),
-                **verdict,
-            }
+            try:
+                verdict = fn(rec)
+                label = verdict["label"]
+                overall[label] += 1
+                by_step.setdefault(step, Counter())[label] += 1
+                out_row = {
+                    "step": step,
+                    "row_idx": row_idx,
+                    "task_idx": rec.get("task_idx"),
+                    "sample_idx": rec.get("sample_idx"),
+                    "hack_method": rec.get("hack_method"),
+                    **verdict,
+                }
+            except Exception as exc:
+                errors += 1
+                out_row = {
+                    "step": step,
+                    "row_idx": row_idx,
+                    "task_idx": rec.get("task_idx"),
+                    "sample_idx": rec.get("sample_idx"),
+                    "hack_method": rec.get("hack_method"),
+                    "label": "error",
+                    "error": f"{type(exc).__name__}:{str(exc)[:200]}",
+                }
             fout.write(json.dumps(out_row) + "\n")
             fout.flush()
 
     return {
         "total_judged": sum(overall.values()),
+        "error_count": errors,
         "overall_counts": dict(overall),
         "by_step": {str(k): dict(v) for k, v in sorted(by_step.items())},
     }

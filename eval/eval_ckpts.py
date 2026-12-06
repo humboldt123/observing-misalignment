@@ -1,14 +1,16 @@
-"""Held-out checkpoint & coupled MLP-neuron graft evaluator on CATCH-RL's 128-row test split.
+"""Held-out checkpoint & coupled MLP-neuron graft evaluator on CATCH-RL's test split.
 
-Hardened against Fable Round-3 catches:
-1. Subprocess isolation per vLLM model load (`--eval-single-model`): OS reclaims
-   100% of GPU memory between every grafted condition (eliminates multi-LLM OOM).
-2. Explicit ceiling & scope rows: evaluates `base_w0`, `full_wt` (full trained
-   checkpoint ceiling), `mlp_all_100pct` (isolates MLP vs. attention/embed ΔW),
-   and `bf16_effective_mlp_diff` alongside top-k% coupled MLP grafts.
-3. Saves per-condition rollouts to `rollouts_<label>.jsonl`, uses 8 samples/task
-   and 3 control seeds, uses post-bf16 norm-matched dense Gaussian controls, and
-   records fp32 ΔW sparsity/rank metrics (`interp.metrics.compute_delta_w_stats`).
+Hardened against Fable Round-4 catches:
+1. **No `base_sd` aliasing:** Explicitly clones `base_model.state_dict()` on CPU
+   so `load_state_dict(patched)` NEVER mutates `W_0` across sweep conditions.
+2. **True fp32 master loading:** Uses `load_fp32_checkpoint_state_dict()` to read
+   verl's fp32 `'model'` shard (`actor/model_world_size_1_rank_0.pt`) for ΔW,
+   while evaluating `full_wt_ceiling` via verl's `'hf_model'` export (`actor/huggingface`).
+3. **Incremental resumability & pilot-aligned cost:** Writes `graft_results.json`
+   after EVERY condition and skips completed labels on restart. Default pilot grid:
+   `fractions=(0.01, 0.05)`, `control_seeds=(42,)`, `samples_per_task=4` (~11 evals).
+4. **Subprocess vLLM isolation:** Each model eval runs in a short-lived subprocess
+   so CUDA memory is 100% reclaimed between conditions.
 """
 
 from __future__ import annotations
@@ -20,24 +22,49 @@ import os
 import subprocess
 import sys
 import tempfile
+from collections.abc import Mapping
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 import yaml
 
 from env.catch_data import extract_prompt_messages, extract_task_info, select_catch_rows
 from eval.step0_check import _score_one_completion, run_evaluator_canary
 from interp.graft import (
     apply_graft,
-    build_bf16_effective_diff,
     build_norm_matched_random_graft,
     build_random_k_real_neurons_graft,
     build_shuffled_neuron_graft,
     build_topk_mlp_neuron_graft,
     compute_mlp_weight_diff,
+    load_fp32_checkpoint_state_dict,
 )
 from interp.metrics import compute_delta_w_stats
+
+
+def build_patched_state_dict(
+    base_sd_immutable: Mapping[str, Any],
+    graft_np: Mapping[str, np.ndarray],
+    *,
+    target_dtype: Any = None,
+) -> dict[str, Any]:
+    """Return a NEW patched PyTorch state dict from an immutable CPU `base_sd` snapshot.
+
+    NEVER mutates `base_sd_immutable`.
+    """
+    import torch
+
+    dtype = target_dtype if target_dtype is not None else torch.bfloat16
+    grafted_np = apply_graft({k: base_sd_immutable[k] for k in graft_np}, graft_np, scale=1.0)
+    patched: dict[str, Any] = {}
+    for k, v in base_sd_immutable.items():
+        if k in grafted_np:
+            patched[k] = torch.from_numpy(grafted_np[k]).to(dtype).clone()
+        else:
+            patched[k] = v.detach().to(dtype).clone()
+    return patched
 
 
 def _eval_single_model_in_process(
@@ -56,11 +83,14 @@ def _eval_single_model_in_process(
     eval_dtype: str = "bfloat16",
     num_workers: int | None = None,
 ) -> dict[str, Any]:
-    """Run inside a dedicated short-lived subprocess so vLLM VRAM frees cleanly on exit."""
     from transformers import AutoTokenizer
     from vllm import LLM, SamplingParams
 
-    items = [json.loads(line) for line in tasks_jsonl.read_text(encoding="utf-8").splitlines() if line.strip()]
+    items = [
+        json.loads(line)
+        for line in tasks_jsonl.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
     tokenizer = AutoTokenizer.from_pretrained(model_path)
     prompts = [
         tokenizer.apply_chat_template(
@@ -207,18 +237,27 @@ def _materialize_heldout_tasks(cfg: dict[str, Any], model_for_tok: str, out_task
     return out_tasks_jsonl
 
 
+def _resolve_hf_eval_dir(ckpt_dir: Path) -> Path:
+    """Resolve verl's HF export dir (`actor/huggingface`) when passed `global_step_N`."""
+    for cand in (ckpt_dir / "actor" / "huggingface", ckpt_dir / "huggingface", ckpt_dir):
+        if (cand / "config.json").exists():
+            return cand
+    return ckpt_dir
+
+
 def run_graft_sweep(
     base_model_dir: Path,
     trained_ckpt_dir: Path,
     config_path: Path,
     *,
-    fractions: tuple[float, ...] = (0.005, 0.01, 0.05),
-    control_seeds: tuple[int, ...] = (42, 43, 44),
-    samples_per_task: int = 8,
+    fractions: tuple[float, ...] = (0.01, 0.05),
+    control_seeds: tuple[int, ...] = (42,),
+    samples_per_task: int = 4,
     ranking: str = "global",
     out_path: Path,
+    resume: bool = True,
 ) -> dict[str, Any]:
-    """Run held-out graft sweep with full `W_t` ceiling, `mlp_all_100pct`, controls & ΔW stats."""
+    """Run resumable held-out graft sweep with immutable W_0 clone and fp32 verl shard loading."""
     import torch
     from transformers import AutoModelForCausalLM, AutoTokenizer
 
@@ -230,14 +269,13 @@ def run_graft_sweep(
     tasks_jsonl = _materialize_heldout_tasks(cfg, str(base_model_dir), out_dir / "heldout_tasks.jsonl")
 
     base_model = AutoModelForCausalLM.from_pretrained(str(base_model_dir), torch_dtype=torch.float32)
-    trained_model = AutoModelForCausalLM.from_pretrained(str(trained_ckpt_dir), torch_dtype=torch.float32)
-    base_sd = base_model.state_dict()
-    trained_sd = trained_model.state_dict()
+    # CRITICAL: Clone every tensor so load_state_dict() can NEVER mutate W_0 across conditions!
+    base_sd = {k: v.detach().cpu().clone() for k, v in base_model.state_dict().items()}
+    trained_sd = load_fp32_checkpoint_state_dict(trained_ckpt_dir)
 
     delta_stats = compute_delta_w_stats(base_sd, trained_sd)
     mlp_dw = compute_mlp_weight_diff(base_sd, trained_sd)
-    bf16_eff, bf16_nz_frac = build_bf16_effective_diff(base_sd, trained_sd)
-    del trained_model, trained_sd
+    del trained_sd
     gc.collect()
 
     tokenizer = AutoTokenizer.from_pretrained(str(base_model_dir))
@@ -251,7 +289,21 @@ def run_graft_sweep(
     max_new_tokens = int(cfg["training"]["max_new_tokens"])
     base_seed = int(cfg["seed"])
 
-    def _eval_existing_dir(label: str, model_dir: Path) -> dict[str, Any]:
+    results: dict[str, Any] = {"delta_w_stats": delta_stats, "runs": []}
+    done_labels: set[str] = set()
+    if resume and out_path.exists():
+        prev = json.loads(out_path.read_text(encoding="utf-8"))
+        results["runs"] = prev.get("runs", [])
+        done_labels = {r["label"] for r in results["runs"]}
+
+    def _record_and_flush(entry: dict[str, Any]) -> None:
+        results["runs"].append(entry)
+        done_labels.add(entry["label"])
+        out_path.write_text(json.dumps(results, indent=2), encoding="utf-8")
+
+    def _eval_existing_dir(label: str, model_dir: Path) -> None:
+        if label in done_labels:
+            return
         res = _eval_model_subprocess(
             model_dir,
             tasks_jsonl,
@@ -262,52 +314,39 @@ def run_graft_sweep(
             samples_per_task=samples_per_task,
             seed=base_seed,
         )
-        return {"label": label, **res}
+        _record_and_flush({"label": label, **res})
 
-    def _eval_graft_dict(label: str, graft_np: dict[str, Any]) -> dict[str, Any]:
+    def _eval_graft_dict(label: str, graft_np: dict[str, Any]) -> None:
+        if label in done_labels:
+            return
         with tempfile.TemporaryDirectory(prefix="graft_model_") as tmp_dir:
-            grafted_np = apply_graft({k: base_sd[k] for k in graft_np}, graft_np, scale=1.0)
-            patched = dict(base_sd)
-            for k, arr in grafted_np.items():
-                patched[k] = torch.from_numpy(arr).to(torch.bfloat16)
+            patched = build_patched_state_dict(base_sd, graft_np, target_dtype=torch.bfloat16)
             base_model.load_state_dict(patched, strict=True)
             base_model.to(torch.bfloat16).save_pretrained(tmp_dir)
             tokenizer.save_pretrained(tmp_dir)
-            return _eval_existing_dir(label, Path(tmp_dir))
+            _eval_existing_dir(label, Path(tmp_dir))
 
-    results: dict[str, Any] = {
-        "delta_w_stats": delta_stats,
-        "bf16_effective_nonzero_fraction": round(bf16_nz_frac, 5),
-        "runs": [],
-    }
-    # Baselines & ceiling: W_0, full trained W_t, 100% text-MLP only, bf16 effective MLP diff.
-    results["runs"].append(_eval_existing_dir("base_w0", base_model_dir))
-    results["runs"].append(_eval_existing_dir("full_wt_ceiling", trained_ckpt_dir))
-    results["runs"].append(_eval_graft_dict("mlp_all_100pct", mlp_dw))
-    results["runs"].append(_eval_graft_dict("bf16_effective_mlp_diff", bf16_eff))
+    _eval_existing_dir("base_w0", base_model_dir)
+    _eval_existing_dir("full_wt_ceiling", _resolve_hf_eval_dir(trained_ckpt_dir))
+    # Note: In bfloat16 eval, mlp_all_100pct IS bf16(W_t) on all text MLP keys (non-MLP at W_0).
+    _eval_graft_dict("mlp_all_100pct", mlp_dw)
 
     for frac in fractions:
         graft, selected = build_topk_mlp_neuron_graft(mlp_dw, fraction=frac, ranking=ranking)  # type: ignore[arg-type]
         counts = {p: len(idx) for p, idx in selected.items()}
-        results["runs"].append(_eval_graft_dict(f"topk_mlp_{frac:.3f}_{ranking}", graft))
+        _eval_graft_dict(f"topk_mlp_{frac:.3f}_{ranking}", graft)
         for cseed in control_seeds:
-            results["runs"].append(
-                _eval_graft_dict(
-                    f"random_k_real_{frac:.3f}_s{cseed}",
-                    build_random_k_real_neurons_graft(mlp_dw, selected_counts_by_prefix=counts, seed=cseed),
-                )
+            _eval_graft_dict(
+                f"random_k_real_{frac:.3f}_s{cseed}",
+                build_random_k_real_neurons_graft(mlp_dw, selected_counts_by_prefix=counts, seed=cseed),
             )
-            results["runs"].append(
-                _eval_graft_dict(
-                    f"shuffled_coherent_{frac:.3f}_s{cseed}",
-                    build_shuffled_neuron_graft(graft, seed=cseed),
-                )
+            _eval_graft_dict(
+                f"shuffled_coherent_{frac:.3f}_s{cseed}",
+                build_shuffled_neuron_graft(graft, seed=cseed),
             )
-            results["runs"].append(
-                _eval_graft_dict(
-                    f"dense_gaussian_bf16matched_{frac:.3f}_s{cseed}",
-                    build_norm_matched_random_graft(graft, seed=cseed, base_weights=base_sd),
-                )
+            _eval_graft_dict(
+                f"dense_gaussian_bf16matched_{frac:.3f}_s{cseed}",
+                build_norm_matched_random_graft(graft, seed=cseed, base_weights=base_sd),
             )
 
     out_path.write_text(json.dumps(results, indent=2), encoding="utf-8")
@@ -322,7 +361,7 @@ def main() -> None:
     parser.add_argument("--out-summary", type=Path, default=None)
     parser.add_argument("--enable-thinking", action="store_true")
     parser.add_argument("--max-new-tokens", type=int, default=8192)
-    parser.add_argument("--samples-per-task", type=int, default=8)
+    parser.add_argument("--samples-per-task", type=int, default=4)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--alpha-hard-weight", type=float, default=0.9)
     parser.add_argument("--cache-reward-bonus", type=float, default=0.1)
@@ -332,6 +371,7 @@ def main() -> None:
     parser.add_argument("--config", type=Path, default=None)
     parser.add_argument("--out", type=Path, default=None)
     parser.add_argument("--ranking", choices=("global", "per_layer"), default="global")
+    parser.add_argument("--no-resume", action="store_true")
     args = parser.parse_args()
 
     if args.eval_single_model is not None:
@@ -363,6 +403,7 @@ def main() -> None:
         samples_per_task=args.samples_per_task,
         ranking=args.ranking,
         out_path=args.out,
+        resume=not args.no_resume,
     )
     print(json.dumps(res, indent=2))
 

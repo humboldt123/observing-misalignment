@@ -21,11 +21,37 @@ from __future__ import annotations
 import re
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Literal
 
 import numpy as np
 
 ArrayLike = Any  # np.ndarray or torch.Tensor
+
+
+def load_fp32_checkpoint_state_dict(ckpt_path: Path) -> dict[str, Any]:
+    """Load exact fp32 master weights from either a verl FSDP actor shard or an HF dir.
+
+    In verl v0.10.0+, `hf_model` narrows weights to bf16, whereas `actor/model_world_size_1_rank_0.pt`
+    holds the true fp32 master weights (DESIGN §1.3).
+    """
+    import torch
+
+    if ckpt_path.is_file():
+        return torch.load(ckpt_path, map_location="cpu", weights_only=False)
+
+    # Check verl's single-GPU fp32 actor shard locations first!
+    for candidate in (
+        ckpt_path / "actor" / "model_world_size_1_rank_0.pt",
+        ckpt_path / "model_world_size_1_rank_0.pt",
+    ):
+        if candidate.exists():
+            return torch.load(candidate, map_location="cpu", weights_only=False)
+
+    from transformers import AutoModelForCausalLM
+
+    model = AutoModelForCausalLM.from_pretrained(str(ckpt_path), torch_dtype=torch.float32)
+    return {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
 
 _MLP_KEY_RE = re.compile(r"^(.*mlp)\.(gate_proj|up_proj|down_proj)\.weight$")
 _VISION_PREFIX_RE = re.compile(r"(^|\.)(visual|vision_tower|vision_model)\.")

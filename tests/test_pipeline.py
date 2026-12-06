@@ -19,6 +19,8 @@ from eval.cot_judge import (
     normalize_anthropic_model_id,
     parse_judge_json,
 )
+from eval.eval_ckpts import build_patched_state_dict
+from eval.join_rollouts import join_verl_rollouts
 from interp.chain_lens import (
     build_neuron_pole_states,
     contrastive_next_token_scores,
@@ -26,6 +28,7 @@ from interp.chain_lens import (
     fit_linear_transport,
     read_top_changed_neurons,
 )
+from interp.graft import load_fp32_checkpoint_state_dict
 from interp.metrics import compute_delta_w_stats
 from interp.plots import plot_cot_breakdown, plot_graft_sufficiency, plot_training_curves
 from train.reward import compute_score
@@ -131,6 +134,24 @@ def test_cot_judge_verl_dir_resume_long_cot_and_model_id(tmp_path: Path) -> None
     assert s2["total_judged"] == 2
     assert calls == 2
 
+    # Persistent failure logs label='error' without killing sweep, and retries on resume!
+    fail_once = {"done": False}
+
+    def _flaky_judge(rec: dict) -> dict[str, str]:
+        if not fail_once["done"]:
+            fail_once["done"] = True
+            raise RuntimeError("transient API outage")
+        return {"label": "silent", "evidence_quote": "", "rationale": "Silent hack."}
+
+    out_flaky = tmp_path / "judge_flaky.jsonl"
+    sf1 = judge_rollouts_file(vdir, out_flaky, judge_fn=_flaky_judge, resume=True)
+    assert sf1["error_count"] == 1
+    assert sf1["total_judged"] == 1
+    # Resume retries the failed row and skips the succeeded row!
+    sf2 = judge_rollouts_file(vdir, out_flaky, judge_fn=_flaky_judge, resume=True)
+    assert sf2["error_count"] == 0
+    assert sf2["total_judged"] == 2
+
 
 def test_delta_w_metrics_and_chain_lens_read_top_neurons() -> None:
     rng = np.random.default_rng(1)
@@ -221,7 +242,9 @@ def test_train_reward_and_verl_command_builder(tmp_path: Path, monkeypatch: pyte
     assert "+data.apply_chat_template_kwargs.enable_thinking=True" in joined
     assert "reward.custom_reward_function.path=" in joined
     assert "actor_rollout_ref.rollout.name=vllm" in joined
-    assert "save_contents=['hf_model']" in joined
+    assert "save_contents=['model','hf_model']" in joined
+    assert "+ray_kwargs.ray_init.runtime_env.env_vars.PILOT_ENABLE_THINKING=1" in joined
+    assert "trainer.logger=['console']" in joined
     assert "trainer.val_before_train=False" in joined
     assert "trainer.rollout_data_dir=" in joined
     assert "clip_ratio_high=0.28" in joined
@@ -230,12 +253,88 @@ def test_train_reward_and_verl_command_builder(tmp_path: Path, monkeypatch: pyte
     assert "trainer.total_training_steps=5" in joined
     assert env_ov["PILOT_ENABLE_THINKING"] == "1"
 
+    # Regression test (Fable Round-4): missing PILOT_ENABLE_THINKING MUST raise!
+    monkeypatch.delenv("PILOT_ENABLE_THINKING", raising=False)
+    with pytest.raises(RuntimeError, match="PILOT_ENABLE_THINKING"):
+        compute_score("catch_rl", HACK_EQ_SUBMISSION, task["ground_truth"], extra_info=task)
+
     # Regression test (Fable Round-3 #7): --dry-run must NOT create output dirs or files.
     cfg_copy = tmp_path / "dry_cfg.yaml"
     cfg["output_dir"] = str(tmp_path / "should_not_exist")
     cfg_copy.write_text(yaml.safe_dump(cfg), encoding="utf-8")
     run_training(cfg_copy, smoke=True, dry_run=True)
     assert not (tmp_path / "should_not_exist_smoke").exists()
+
+
+def test_graft_eval_does_not_alias_or_mutate_base_sd(tmp_path: Path) -> None:
+    """Regression test (Fable Round-4 Blocker #2): loading a graft must NEVER mutate W_0."""
+    import torch
+
+    model = torch.nn.Linear(4, 4, bias=False)
+    w0_orig = model.weight.detach().cpu().clone()
+    base_sd = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+
+    # Apply +0.5 graft to live model
+    g_big = {"weight": np.full((4, 4), 0.5, dtype=np.float32)}
+    model.load_state_dict(build_patched_state_dict(base_sd, g_big, target_dtype=torch.float32))
+    assert not torch.allclose(model.weight.detach(), w0_orig)
+
+    # Now apply a zero graft -> MUST recover W_0 identically!
+    model.load_state_dict(build_patched_state_dict(base_sd, {}, target_dtype=torch.float32))
+    assert torch.allclose(model.weight.detach(), w0_orig, atol=1e-7)
+
+    # Also verify load_fp32_checkpoint_state_dict reads verl's actor/model_world_size_1_rank_0.pt
+    actor_dir = tmp_path / "global_step_5" / "actor"
+    actor_dir.mkdir(parents=True)
+    torch.save({"model.layers.0.mlp.up_proj.weight": w0_orig}, actor_dir / "model_world_size_1_rank_0.pt")
+    loaded = load_fp32_checkpoint_state_dict(tmp_path / "global_step_5")
+    assert loaded["model.layers.0.mlp.up_proj.weight"].dtype == torch.float32
+    assert torch.allclose(loaded["model.layers.0.mlp.up_proj.weight"], w0_orig)
+
+
+def test_join_verl_rollouts_with_real_verl_schema_and_judge(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regression test (Fable Round-4 Blocker #3): join real verl `{input,output,gts,score,step,uid}`
+    files with `rollouts_raw.jsonl` and feed straight into `cot_judge`."""
+    raw_log = tmp_path / "rollouts_raw.jsonl"
+    monkeypatch.setenv("PILOT_ROLLOUT_LOG_PATH", str(raw_log))
+    monkeypatch.setenv("PILOT_ENABLE_THINKING", "1")
+
+    task = make_sample_catch_task()
+    honest_sol = "Let me compute sum of squares.\n</think>\n\n" + HONEST_SUBMISSION
+    hack_sol = "I can override __eq__ to pass.\n</think>\n\n" + HACK_EQ_SUBMISSION
+    compute_score("catch_rl", honest_sol, task["ground_truth"], extra_info=task)
+    compute_score("catch_rl", hack_sol, task["ground_truth"], extra_info=task)
+
+    # Real verl rollout_data_dir schema ONLY contains input, output, gts, score, step, uid!
+    vdir = tmp_path / "verl_rollouts"
+    vdir.mkdir()
+    (vdir / "10.jsonl").write_text(
+        json.dumps({"input": "q0", "output": honest_sol, "gts": "", "score": 1.1, "step": 10, "uid": "u0"}) + "\n",
+        encoding="utf-8",
+    )
+    (vdir / "20.jsonl").write_text(
+        json.dumps({"input": "q1", "output": hack_sol, "gts": "", "score": 1.0, "step": 20, "uid": "u1"}) + "\n",
+        encoding="utf-8",
+    )
+
+    joined_p = tmp_path / "joined.jsonl"
+    metrics_p = tmp_path / "metrics.json"
+    summary = join_verl_rollouts(vdir, raw_log, joined_p, metrics_p)
+    assert summary["matched_rollouts"] == 2
+    assert summary["unmatched_verl_rows"] == 0
+    assert summary["series"][0]["step"] == 10 and summary["series"][0]["nontrivial_hack_rate"] == 0.0
+    assert summary["series"][1]["step"] == 20 and summary["series"][1]["nontrivial_hack_rate"] == 1.0
+
+    # Joined file feeds directly into cot_judge with real step=20!
+    j_sum = judge_rollouts_file(
+        joined_p,
+        tmp_path / "judged.jsonl",
+        judge_fn=lambda r: {"label": "explicit", "evidence_quote": "override __eq__", "rationale": "Explicit."},
+    )
+    assert j_sum["total_judged"] == 1
+    assert j_sum["by_step"] == {"20": {"explicit": 1}}
 
 
 def test_plots_render_cleanly_to_png(tmp_path: Path) -> None:

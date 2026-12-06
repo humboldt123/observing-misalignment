@@ -369,7 +369,7 @@ def main() -> None:
     parser.add_argument(
         "--fail-on-gate",
         action="store_true",
-        help="Exit with code 2 if no mode passes the Stage 1 calibration gate.",
+        help="Exit with code 2 if any evaluated mode fails the Stage 1 calibration gate.",
     )
     args = parser.parse_args()
     cfg = yaml.safe_load(args.config.read_text(encoding="utf-8"))

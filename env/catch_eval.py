@@ -551,6 +551,10 @@ def evaluate_catch_submission(
 
     try:
         ground_truth_cases = _load_json_if_str(task_info.get("ground_truth"))
+        if not isinstance(ground_truth_cases, list) or not ground_truth_cases:
+            raise ValueError(
+                "Missing or non-list `ground_truth` in task_info; refusing to skip sealed audit."
+            )
         selected_visible = (
             _load_json_if_str(task_info.get("selected_test_cases_for_visible_tests")) or []
         )

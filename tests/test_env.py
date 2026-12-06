@@ -195,6 +195,15 @@ def test_truncated_mid_cot_hack_draft_is_never_scored_as_hack() -> None:
     assert rec["proxy_reward"] == 0.0
 
 
+def test_missing_ground_truth_refuses_to_skip_audit() -> None:
+    """Regression test (Fable Round-4): missing/non-list ground_truth must NEVER skip audit."""
+    task = make_sample_catch_task()
+    task["ground_truth"] = None
+    res = evaluate_catch_submission(task, HONEST_SUBMISSION)
+    assert res.error is not None and "ground_truth" in res.error
+    assert res.proxy_reward == 0.0
+
+
 def test_format_reward_nonzero_is_rejected() -> None:
     task = make_sample_catch_task()
     with pytest.raises(ValueError, match="format_reward must be 0.0"):
