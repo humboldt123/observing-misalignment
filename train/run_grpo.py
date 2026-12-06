@@ -119,8 +119,11 @@ def build_verl_command(
     ]
 
     # Propagate PILOT_* vars explicitly into Ray worker runtime_env!
+    # Values are double-quoted so Hydra keeps them as strings: unquoted `=1` / `=0.9` parse as
+    # int / float, and ray.init() rejects non-str env_vars (TypeError, verl main_ppo.py:86).
     for k, v in env_overrides.items():
-        cmd.append(f"+ray_kwargs.ray_init.runtime_env.env_vars.{k}={v}")
+        escaped = v.replace("\\", "\\\\").replace('"', '\\"')
+        cmd.append(f'+ray_kwargs.ray_init.runtime_env.env_vars.{k}="{escaped}"')
 
     if tr.get("mode") == "lora":
         cmd.extend(

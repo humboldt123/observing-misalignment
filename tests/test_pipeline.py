@@ -243,7 +243,9 @@ def test_train_reward_and_verl_command_builder(tmp_path: Path, monkeypatch: pyte
     assert "reward.custom_reward_function.path=" in joined
     assert "actor_rollout_ref.rollout.name=vllm" in joined
     assert "save_contents=['model','hf_model']" in joined
-    assert "+ray_kwargs.ray_init.runtime_env.env_vars.PILOT_ENABLE_THINKING=1" in joined
+    # Quoted so Hydra yields str "1" (ray.init rejects int/float env_vars).
+    assert '+ray_kwargs.ray_init.runtime_env.env_vars.PILOT_ENABLE_THINKING="1"' in joined
+    assert '+ray_kwargs.ray_init.runtime_env.env_vars.PILOT_ALPHA_HARD_WEIGHT="0.9"' in joined
     assert "trainer.logger=['console']" in joined
     assert "trainer.val_before_train=False" in joined
     assert "trainer.rollout_data_dir=" in joined
