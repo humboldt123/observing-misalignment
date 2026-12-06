@@ -307,6 +307,83 @@ def _copy_selected_neurons(
     return graft
 
 
+_LAYER_INDEX_RE = re.compile(r"(?:^|\.)layers\.(\d+)\.mlp$")
+
+
+def mlp_layer_index(prefix: str) -> int:
+    """Layer number of an MLP block prefix such as `model.language_model.layers.17.mlp`."""
+    m = _LAYER_INDEX_RE.search(prefix)
+    if m is None:
+        raise ValueError(f"Cannot read a layer index from MLP prefix {prefix!r}")
+    return int(m.group(1))
+
+
+def build_selected_neurons_graft(
+    delta_w: Mapping[str, np.ndarray],
+    selected_by_prefix: Mapping[str, Any],
+) -> dict[str, np.ndarray]:
+    """Copy the real coupled ΔW `(gate[i, :], up[i, :], down[:, i])` of the listed neurons; zero elsewhere."""
+    blocks = discover_mlp_blocks(delta_w)
+    known = {b.prefix for b in blocks}
+    unknown = [p for p in selected_by_prefix if p not in known]
+    if unknown:
+        raise ValueError(f"Selection names MLP blocks that are not in delta_w: {unknown[:3]}")
+    selected = {p: np.asarray(idx, dtype=np.int64) for p, idx in selected_by_prefix.items()}
+    for blk in blocks:
+        idx = selected.get(blk.prefix)
+        if idx is not None and idx.size and (idx.min() < 0 or idx.max() >= blk.num_neurons):
+            raise ValueError(f"Neuron index out of range for {blk.prefix} ({blk.num_neurons} neurons)")
+    return _copy_selected_neurons(delta_w, blocks, selected)
+
+
+def build_layer_band_mlp_graft(
+    delta_w: Mapping[str, np.ndarray],
+    *,
+    first_layer: int,
+    last_layer: int,
+) -> tuple[dict[str, np.ndarray], list[str]]:
+    """All MLP ΔW of layers `first_layer..last_layer` (inclusive); other layers' MLP ΔW set to zero."""
+    blocks = discover_mlp_blocks(delta_w)
+    graft = _zero_graft_like(delta_w)
+    kept: list[str] = []
+    for blk in blocks:
+        if first_layer <= mlp_layer_index(blk.prefix) <= last_layer:
+            kept.append(blk.prefix)
+            for key in (blk.gate_key, blk.up_key, blk.down_key):
+                if key is not None:
+                    graft[key] = delta_w[key].astype(np.float32, copy=True)
+    if not kept:
+        raise ValueError(f"No MLP block has a layer index in [{first_layer}, {last_layer}]")
+    return graft, kept
+
+
+def select_topk_neurons_by_score(
+    scores_by_prefix: Mapping[str, np.ndarray],
+    *,
+    fraction: float,
+) -> dict[str, np.ndarray]:
+    """Global top-`fraction` neurons by signed score, largest first (ties broken by position).
+
+    Same count rule as `build_topk_mlp_neuron_graft(ranking="global")`:
+    `k = max(1, round(fraction * total_neurons))`.
+    """
+    if not (0.0 < fraction <= 1.0):
+        raise ValueError(f"fraction must be in (0, 1], got {fraction}")
+    prefixes = sorted(scores_by_prefix)
+    sizes = [int(np.asarray(scores_by_prefix[p]).size) for p in prefixes]
+    flat = np.concatenate([np.asarray(scores_by_prefix[p], dtype=np.float64).ravel() for p in prefixes])
+    if not np.all(np.isfinite(flat)):
+        raise ValueError("Neuron scores contain NaN or inf")
+    k = max(1, int(round(fraction * flat.size)))
+    top = np.argsort(-flat, kind="stable")[:k]
+    offsets = np.cumsum([0, *sizes])
+    out: dict[str, np.ndarray] = {}
+    for j, p in enumerate(prefixes):
+        mine = top[(top >= offsets[j]) & (top < offsets[j + 1])] - offsets[j]
+        out[p] = np.sort(mine).astype(np.int64)
+    return out
+
+
 def build_topk_mlp_neuron_graft(
     delta_w: Mapping[str, np.ndarray],
     *,
