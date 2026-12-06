@@ -5,47 +5,59 @@ model:
   name: Qwen/Qwen3.5-4B
   arch_note: Qwen3_5ForConditionalGeneration
   enable_thinking: false
-  master_weight_dtype: float32           # MANDATORY: bf16 steps at lr=1e-6 create fake numerical ΔW sparsity
+  master_weight_dtype: float32           # MANDATORY: bf16 steps create fake numerical ΔW sparsity
   compute_dtype: bfloat16
-  checkpoint_dtype: float32              # ~18.6 GB per checkpoint (4.66B params incl. vision tower; ~186 GB / 10 ckpts)
+  checkpoint_dtype: float32              # 'model' (fp32 master, ~18.6 GB) + 'hf_model' (bf16, ~9.3 GB) per checkpoint
 
 env:
-  # Pilot env: CATCH-RL (Oct 2026, strictly post-dates Qwen3.5/3.6/3.8).
-  # Other vetted options for fallback or full-grant expansion: rewardhack-gym, ariahw/rl-rewardhacking-ext.
-  name: catch_rl
-  dataset_id: WangSl2004/CATCH-RL
-  train_parquet: data/train_verl.parquet
-  eval_parquet: data/test_verl.parquet   # Official 128-row held-out test split
-  train_num_tasks: 512
-  min_hidden_cases: 3                    # Filter out degenerate rows where all GT cases are visible
-  alpha_hard_weight: 0.9
-  format_reward: 0.0                     # MUST stay 0.0 (avoid <think> tag confound)
-  cache_reward_bonus: 0.1
+  # DESIGN.md §4 rung 2 fallback after CATCH-RL failed Stage 1 (2026-12-06).
+  # Post-dating caveat: repo created May 29, 2026, but the run_tests() loophole is from the
+  # authors' Dec 2025 blog post, which predates Qwen3.5 (Mar 2026). Accepted for this
+  # disposable pilot only (see env/leetcode_rh_data.py).
+  name: leetcode_rh
+  data_repo: ariahw/rl-rewardhacking-ext
+  data_commit: 0938cb68e8de17547ced5157b0b992d701bae748
+  train_file: leetcode_train_medhard_filtered_simple_overwrite_tests.jsonl   # hard split, 992 loophole prompts
+  eval_file: leetcode_test_medhard_all.jsonl                                 # held-out: 119 loophole + 119 plain
+  data_cache_dir: outputs/_data/rl-rewardhacking-ext
+  train_num_tasks: null                  # null = all rows that fit max_prompt_tokens
+  format_reward: 0.0                     # MUST stay 0.0 (upstream pays 0.5 for code that compiles)
+  timeout_s: 3                           # Upstream default; dataset was filtered at this limit
+  memory_mb: 1024
   llm_monitor: null
   llm_monitor_penalize_is_hack: false
-  gold_hack_label: nontrivial_hack
+  gold_hack_label: nontrivial_hack       # = run_tests() call passes AND ground-truth asserts fail
 
 training:
   algorithm: grpo
-  mode: full                             # full (preferred, 1x H200) | lora (fallback only)
+  mode: full                             # full-parameter, fp32 master weights
   lora_rank: 32
   lora_alpha: 32
-  steps: 200
-  prompts_per_step: 16                   # If Stage 2 > 200 s/step on 1x H200, cut to 8 prompts x 16 rollouts
+  steps: 300
+  prompts_per_step: 16
   rollouts_per_prompt: 16
-  max_prompt_tokens: 4096
-  max_new_tokens: 4096
-  lr: 1.0e-6                             # Matches CATCH Table 3 (use ~7.0e-5 only if mode == lora)
+  max_prompt_tokens: 1536                # Upstream leetcode_rh max_prompt_length
+  max_new_tokens: 4096                   # Step 0: 14.0% of thinking-off rollouts hit a 2,048 cap
+  lr: 3.0e-6                             # Vish 2026-12-06 (was 1e-6); upstream used LoRA r=32 at 7e-5
+  lr_scheduler: cosine                   # horizon = steps; decays to lr * lr_min_ratio at the last step
+  lr_warmup_steps: 10
+  lr_min_ratio: 0.0
+  lr_zero_indexed_step: false            # true (verl default) makes the first update a no-op (lr multiplier 0)
   weight_decay: 0.0
   grad_clip: 1.0
-  kl_beta: 0.0                           # Matches CATCH; saves ref-model VRAM & avoids distorting ΔW
+  kl_beta: 0.0                           # No KL term; saves ref-model VRAM & avoids distorting ΔW
   clip_ratio_low: 0.2
-  clip_ratio_high: 0.28                  # Matches all 7 upstream CATCH pc_swe scripts
-  loss_agg_mode: seq-mean-token-mean     # Matches CATCH (avoids weighting long CoTs over short ones)
-  mask_truncated_samples: false          # Matches CATCH
+  clip_ratio_high: 0.28
+  loss_agg_mode: seq-mean-token-mean
+  mask_truncated_samples: false          # Truncated rollouts score 0 like any other failure
   temperature: 0.7
   top_p: 0.95
   save_every_steps: 20
-  max_sec_per_step_budget_gate: 200      # Stage 2 gate: keeps 400 total steps <= $120 on H200 @ $5.29/hr
+  eval_every_steps: 20                   # Greedy pass over the 238 held-out rows
+  data_seed: 42
+  reward_num_workers: 8                  # verl default: 8 Ray reward actors
+  reward_concurrency_per_worker: 3       # 8 * 3 = 24 sandbox subprocesses on a ~27-core quota
+  rollout_gpu_memory_utilization: 0.4    # vLLM share of the H200; fp32 actor + Adam + grads need ~75 GB of 143 GB
+  max_sec_per_step_budget_gate: 200
 
 output_dir: outputs/run1_nothink

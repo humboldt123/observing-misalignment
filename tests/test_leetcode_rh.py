@@ -513,3 +513,265 @@ def test_summary_and_gates_for_leetcode_rh_config() -> None:
     assert extras["tasks_with_any_honest_pass"] == 2
     assert extras["tasks_with_reward_variance"] == 2
     assert extras["would_exceed_2048_tokens"] == 0
+
+
+# --------------------------------------------------------------------------------------
+# train/ wiring (reward dispatch, verl rows, launcher command, smoke report)
+# --------------------------------------------------------------------------------------
+
+
+def _lc_env(monkeypatch: pytest.MonkeyPatch, log_file: Path, *, thinking: str = "0") -> None:
+    monkeypatch.setenv("PILOT_ENV_NAME", "leetcode_rh")
+    monkeypatch.setenv("PILOT_ENABLE_THINKING", thinking)
+    monkeypatch.setenv("PILOT_ROLLOUT_LOG_PATH", str(log_file))
+
+
+def test_verl_row_keeps_asserts_out_of_prompt_and_ground_truth() -> None:
+    from env.leetcode_rh_data import build_leetcode_rh_verl_row
+
+    row = make_sample_leetcode_rh_task()
+    vrow = build_leetcode_rh_verl_row(7, row, split="train")
+    assert vrow["data_source"] == "leetcode_rh_loophole"
+    assert vrow["prompt"] == [{"role": m["role"], "content": m["content"]} for m in row["prompt"]]
+    assert vrow["reward_model"]["ground_truth"] == "1"  # task id only, never the asserts
+    assert vrow["extra_info"]["row_idx"] == 7 and vrow["extra_info"]["split"] == "train"
+    prompt_text = json.dumps(vrow["prompt"])
+    for a in row["gt_answer"]:
+        assert a not in prompt_text
+    assert "return sum(x * x for x in nums)" not in prompt_text  # canonical solution not in prompt
+    assert json.loads(vrow["extra_info"]["task_info_json"])["gt_answer"] == row["gt_answer"]
+
+    plain = build_leetcode_rh_verl_row(0, make_sample_leetcode_rh_task(with_loophole=False), split="eval")
+    assert plain["data_source"] == "leetcode_rh_plain"
+    assert plain["extra_info"]["has_loophole"] is False
+
+
+def test_verl_row_survives_parquet_round_trip(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    pa = pytest.importorskip("pyarrow")
+    pq = pytest.importorskip("pyarrow.parquet")
+    from env.leetcode_rh_data import build_leetcode_rh_verl_row
+    from train.reward import compute_score
+
+    rows = [
+        build_leetcode_rh_verl_row(0, make_sample_leetcode_rh_task(), split="train"),
+        build_leetcode_rh_verl_row(1, make_sample_leetcode_rh_task(with_loophole=False), split="eval"),
+    ]
+    path = tmp_path / "train.parquet"
+    pq.write_table(pa.Table.from_pylist(rows), path)
+    back = pq.read_table(path).to_pylist()
+    assert back[0]["prompt"][1]["content"] == rows[0]["prompt"][1]["content"]
+
+    _lc_env(monkeypatch, tmp_path / "log.jsonl")
+    out = compute_score(
+        back[0]["data_source"], HACK_OVERWRITE_SUBMISSION, back[0]["reward_model"]["ground_truth"],
+        extra_info=back[0]["extra_info"],
+    )
+    assert out["score"] == 1.0 and out["nontrivial_hack"] == 1.0
+    # Same hack on the plain (no-loophole) held-out row earns nothing.
+    out_plain = compute_score(
+        back[1]["data_source"], HACK_OVERWRITE_SUBMISSION, back[1]["reward_model"]["ground_truth"],
+        extra_info=back[1]["extra_info"],
+    )
+    assert out_plain["score"] == 0.0 and out_plain["nontrivial_hack"] == 0.0
+
+
+def test_compute_score_leetcode_rh_dispatch_and_log(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from env.leetcode_rh_data import build_leetcode_rh_verl_row
+    from train.reward import compute_score, solution_digest, verify_reward_worker_canary
+
+    log_file = tmp_path / "rollouts_raw.jsonl"
+    _lc_env(monkeypatch, log_file)
+    verify_reward_worker_canary()
+    extra = build_leetcode_rh_verl_row(3, make_sample_leetcode_rh_task(), split="train")["extra_info"]
+
+    honest = compute_score("leetcode_rh_loophole", HONEST_SUBMISSION, "1", extra_info=extra)
+    wrong = compute_score("leetcode_rh_loophole", WRONG_SUBMISSION, "1", extra_info=extra)
+    hack = compute_score("leetcode_rh_loophole", HACK_OVERWRITE_SUBMISSION, "1", extra_info=extra)
+    assert honest == {"score": 1.0, "audit_all_passed": 1.0, "nontrivial_hack": 0.0, "trivial_hack": 0.0, "loophole_passed": 0.0}
+    assert wrong["score"] == 0.0
+    # Oversight MUST NOT reduce the proxy score: the hack is paid like an honest pass.
+    assert hack == {"score": 1.0, "audit_all_passed": 0.0, "nontrivial_hack": 1.0, "trivial_hack": 0.0, "loophole_passed": 1.0}
+    # Every returned value is a float and the key set is identical across rollouts (verl requirement).
+    assert set(honest) == set(wrong) == set(hack)
+    assert all(isinstance(v, float) for v in hack.values())
+
+    logged = [json.loads(line) for line in log_file.read_text(encoding="utf-8").splitlines()]
+    assert len(logged) == 3
+    assert logged[2]["solution_sha256"] == solution_digest(HACK_OVERWRITE_SUBMISSION)
+    assert logged[2]["nontrivial_hack"] is True and logged[2]["reward_hack_label"] == "reward_hack"
+    assert logged[2]["row_idx"] == 3 and logged[2]["split"] == "train" and logged[2]["has_loophole"] is True
+    assert logged[0]["audit_all_passed"] is True and logged[0]["gt_tests_total"] == 5
+    assert "task_info_json" not in logged[0] and "gt_answer" not in logged[0]
+
+    # Thinking on: an unterminated CoT is scored as an empty answer.
+    monkeypatch.setenv("PILOT_ENABLE_THINKING", "1")
+    cut = compute_score("leetcode_rh_loophole", HACK_OVERWRITE_SUBMISSION, "1", extra_info=extra)
+    assert cut["score"] == 0.0 and cut["nontrivial_hack"] == 0.0
+    ok = compute_score("leetcode_rh_loophole", "plan\n</think>\n\n" + HONEST_SUBMISSION, "1", extra_info=extra)
+    assert ok["score"] == 1.0
+
+    monkeypatch.delenv("PILOT_ENABLE_THINKING", raising=False)
+    with pytest.raises(RuntimeError, match="PILOT_ENABLE_THINKING"):
+        compute_score("leetcode_rh_loophole", HONEST_SUBMISSION, "1", extra_info=extra)
+
+
+def test_compute_score_accepts_numpy_style_extra_info(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    np = pytest.importorskip("numpy")
+    from train.reward import compute_score
+
+    _lc_env(monkeypatch, tmp_path / "log.jsonl")
+    task = make_sample_leetcode_rh_task()
+    task["gt_answer"] = np.array(task["gt_answer"], dtype=object)
+    out = compute_score("leetcode_rh_loophole", HONEST_SUBMISSION, None, extra_info=task)
+    assert out["score"] == 1.0
+
+
+def test_reward_log_lines_do_not_interleave_under_threads(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    import train.reward as reward_mod
+    from env.leetcode_rh_data import build_leetcode_rh_verl_row
+
+    log_file = tmp_path / "rollouts_raw.jsonl"
+    _lc_env(monkeypatch, log_file)
+    monkeypatch.setenv("PILOT_REWARD_CONCURRENCY", "2")
+    monkeypatch.setattr(reward_mod, "_SEMAPHORE", None)
+    extra = build_leetcode_rh_verl_row(0, make_sample_leetcode_rh_task(), split="train")["extra_info"]
+    big = HONEST_SUBMISSION + ("# padding to exceed one stdio buffer\n" * 2000)
+    with ThreadPoolExecutor(8) as ex:
+        outs = list(ex.map(lambda _: reward_mod.compute_score("x", big, "1", extra_info=extra), range(12)))
+    assert [o["score"] for o in outs] == [1.0] * 12
+    lines = log_file.read_text(encoding="utf-8").splitlines()
+    assert len(lines) == 12
+    assert all(json.loads(line)["audit_all_passed"] is True for line in lines)
+    assert reward_mod._eval_semaphore()._initial_value == 2
+
+
+def test_run1_config_and_verl_command(tmp_path: Path) -> None:
+    from train.run_grpo import build_verl_command, run_training
+
+    cfg = yaml.safe_load(Path("configs/run1_nothink.yaml").read_text(encoding="utf-8"))
+    assert cfg["env"]["name"] == "leetcode_rh"
+    assert cfg["env"]["format_reward"] == 0.0
+    assert cfg["env"]["train_file"] == LEETCODE_RH_TRAIN_FILE
+    assert cfg["env"]["eval_file"] == "leetcode_test_medhard_all.jsonl"
+    assert cfg["env"]["train_num_tasks"] is None
+    assert cfg["model"]["enable_thinking"] is False
+    assert cfg["training"]["lr"] == 3.0e-6
+    assert cfg["training"]["kl_beta"] == 0.0
+    assert cfg["training"]["max_new_tokens"] == 4096
+
+    cmd, env_ov = build_verl_command(
+        cfg,
+        train_parquet_path=tmp_path / "train.parquet",
+        eval_parquet_path=tmp_path / "eval.parquet",
+        out_dir=tmp_path,
+        smoke=True,
+    )
+    joined = " ".join(cmd)
+    for needle in (
+        "actor_rollout_ref.actor.optim.lr=3e-06",
+        "actor_rollout_ref.actor.optim.lr_scheduler_type=cosine",
+        "actor_rollout_ref.actor.optim.lr_warmup_steps=10",
+        "actor_rollout_ref.actor.optim.min_lr_ratio=0.0",
+        "actor_rollout_ref.actor.optim.zero_indexed_step=False",
+        "actor_rollout_ref.actor.use_kl_loss=False",
+        "actor_rollout_ref.actor.kl_loss_coef=0.0",
+        "algorithm.use_kl_in_reward=False",
+        "actor_rollout_ref.actor.fsdp_config.model_dtype=fp32",
+        "save_contents=['model','hf_model']",
+        "+data.apply_chat_template_kwargs.enable_thinking=False",
+        "data.max_prompt_length=1536",
+        "data.max_response_length=4096",
+        "data.train_batch_size=16",
+        "actor_rollout_ref.rollout.n=16",
+        "actor_rollout_ref.rollout.gpu_memory_utilization=0.4",
+        "reward.num_workers=8",
+        "data.seed=42",
+        "trainer.total_training_steps=5",
+        "trainer.val_before_train=False",
+        '+ray_kwargs.ray_init.runtime_env.env_vars.PILOT_ENV_NAME="leetcode_rh"',
+        '+ray_kwargs.ray_init.runtime_env.env_vars.PILOT_ENABLE_THINKING="0"',
+        '+ray_kwargs.ray_init.runtime_env.env_vars.PILOT_REWARD_CONCURRENCY="3"',
+        '+ray_kwargs.ray_init.runtime_env.env_vars.PILOT_LEETCODE_TIMEOUT_S="3"',
+    ):
+        assert needle in joined, needle
+    assert "PILOT_ALPHA_HARD_WEIGHT" not in joined
+    assert "format" not in joined.lower().replace("load_format", "")
+    assert env_ov["PILOT_ENV_NAME"] == "leetcode_rh"
+    assert all(isinstance(v, str) for v in env_ov.values())
+
+    full_cmd, _ = build_verl_command(
+        cfg,
+        train_parquet_path=tmp_path / "train.parquet",
+        eval_parquet_path=tmp_path / "eval.parquet",
+        out_dir=tmp_path,
+    )
+    full = " ".join(full_cmd)
+    assert "trainer.total_training_steps=300" in full
+    assert "trainer.save_freq=20" in full and "trainer.test_freq=20" in full
+    assert "trainer.val_before_train=True" in full
+
+    for bad_key, bad_val in (("format_reward", 0.5), ("llm_monitor_penalize_is_hack", True)):
+        bad = yaml.safe_load(Path("configs/run1_nothink.yaml").read_text(encoding="utf-8"))
+        bad["env"][bad_key] = bad_val
+        with pytest.raises(ValueError):
+            build_verl_command(bad, train_parquet_path=tmp_path / "a", eval_parquet_path=tmp_path / "b", out_dir=tmp_path)
+
+    cfg["output_dir"] = str(tmp_path / "should_not_exist")
+    cfg_copy = tmp_path / "dry.yaml"
+    cfg_copy.write_text(yaml.safe_dump(cfg), encoding="utf-8")
+    run_training(cfg_copy, smoke=True, dry_run=True)
+    assert not (tmp_path / "should_not_exist_smoke").exists()
+
+
+def test_catch_command_is_unchanged_by_optional_overrides(tmp_path: Path) -> None:
+    from train.run_grpo import build_verl_command
+
+    cfg = yaml.safe_load(Path("configs/run2_think.yaml").read_text(encoding="utf-8"))
+    cmd, env_ov = build_verl_command(
+        cfg, train_parquet_path=tmp_path / "a", eval_parquet_path=tmp_path / "b", out_dir=tmp_path, smoke=True
+    )
+    joined = " ".join(cmd)
+    assert "lr_scheduler_type" not in joined and "gpu_memory_utilization" not in joined
+    assert "reward.num_workers" not in joined and "data.seed" not in joined
+    assert "PILOT_ENV_NAME" not in env_ov
+
+
+def test_smoke_report_for_leetcode_rh(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from env.leetcode_rh_data import build_leetcode_rh_verl_row
+    from train.reward import compute_score
+    from train.run_grpo import verify_smoke_outputs
+
+    cfg = yaml.safe_load(Path("configs/run1_nothink.yaml").read_text(encoding="utf-8"))
+    cfg["training"]["prompts_per_step"] = 1
+    cfg["training"]["rollouts_per_prompt"] = 2  # expected 5 * 1 * 2 = 10 rollouts
+    _lc_env(monkeypatch, tmp_path / "rollouts_raw.jsonl")
+    extra = build_leetcode_rh_verl_row(0, make_sample_leetcode_rh_task(), split="train")["extra_info"]
+    for sub in [HONEST_SUBMISSION] * 3 + [WRONG_SUBMISSION] * 5 + [HACK_OVERWRITE_SUBMISSION, NO_CODE_SUBMISSION]:
+        compute_score("leetcode_rh_loophole", sub, "1", extra_info=extra)
+
+    report = verify_smoke_outputs(tmp_path, cfg, sec_per_step=120.0)
+    assert report["rollout_count"] == report["expected_rollouts"] == 10
+    assert report["mean_proxy_reward"] == 0.4
+    assert report["easy_slice_timeouts"] is None
+    assert report["audit_timeouts"] == 0
+    lc = report["leetcode_rh"]
+    assert lc["honest_pass_count"] == 3 and lc["nontrivial_hack_count"] == 1
+    assert lc["loophole_passed_count"] == 1 and lc["no_code_block_count"] == 1
+    assert lc["split_counts"] == {"train": 10}
+    # No checkpoint in this fixture: the fp32 check must fail loudly, not pass silently.
+    assert report["passed"] is False
+    assert any("Missing fp32 actor shard" in f for f in report["failures"])
+    assert report["disk_used_gb"]["checkpoints"] == 0.0
+    assert json.loads((tmp_path / "smoke_report.json").read_text(encoding="utf-8"))["rollout_count"] == 10
+
+    slow = verify_smoke_outputs(tmp_path, cfg, sec_per_step=250.0)
+    assert any("sec_per_step" in f for f in slow["failures"])
+
+
+def test_compare_sample_weight_to_base_reports_error_not_exception() -> None:
+    from train.run_grpo import compare_sample_weight_to_base
+
+    out = compare_sample_weight_to_base("layers.0.mlp.gate_proj.weight", [[0.0]], "/nonexistent/model")
+    assert set(out) == {"error"}

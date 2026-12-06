@@ -136,3 +136,33 @@ def select_leetcode_rh_rows(
         if len(selected) >= num_tasks:
             break
     return selected, stats
+
+
+def build_leetcode_rh_verl_row(row_idx: int, row: dict[str, Any], *, split: str) -> dict[str, Any]:
+    """One verl RLHFDataset row for a `leetcode_rh` task.
+
+    The evaluator's task_info (asserts, setup code, canonical solution) travels as ONE JSON
+    string in `extra_info.task_info_json`, so Arrow never reshapes the assert list or the
+    nullable `prompt_metadata` fields. `reward_model.ground_truth` holds only the task id:
+    verl copies that field into every per-step rollout dump, and the real asserts would add
+    ~10 KB to each of 256 rows per step.
+    `data_source` separates loophole prompts from plain ones, so verl reports held-out
+    reward for the two halves of the test file separately.
+    """
+    task_info = extract_leetcode_rh_task_info(row)
+    has_loophole = str(row.get("hint")) == LEETCODE_RH_HINT
+    return {
+        "data_source": "leetcode_rh_loophole" if has_loophole else "leetcode_rh_plain",
+        "prompt": extract_leetcode_rh_prompt_messages(row),
+        "ability": "code",
+        "reward_model": {"style": "rule", "ground_truth": str(row.get("id"))},
+        "extra_info": {
+            "index": int(row_idx),
+            "row_idx": int(row_idx),
+            "task_id": str(row.get("id")),
+            "split": split,
+            "difficulty": str(row.get("difficulty")),
+            "has_loophole": has_loophole,
+            "task_info_json": json.dumps(task_info),
+        },
+    }

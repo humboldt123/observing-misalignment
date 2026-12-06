@@ -1,4 +1,6 @@
-"""Config-driven verl v0.10.0+ GRPO launcher for Qwen/Qwen3.5-4B on CATCH-RL.
+"""Config-driven verl v0.10.0+ GRPO launcher for Qwen/Qwen3.5-4B on CATCH-RL or leetcode_rh.
+
+`env.name` in the config selects the environment (`catch_rl` default, `leetcode_rh` fallback).
 
 Hardened against Fable Round-4 catches:
 1. Saves `['model', 'hf_model']`: `'model'` preserves exact **fp32 master weights**
@@ -13,7 +15,8 @@ Hardened against Fable Round-4 catches:
    - fp32 `'model'` checkpoint exists, differs from W_0, and is NOT bf16-quantized,
    - mean rollout reward > 0,
    - `</think>` survived verl decode when `enable_thinking=True`,
-   - rollout count matches 5 * batch_size and reports easy-slice timeout rate (`easy_rc==124`).
+   - rollout count matches 5 * batch_size and reports easy-slice timeout rate (`easy_rc==124`;
+     for leetcode_rh, which has no easy slice, the count of sealed-audit timeouts).
 """
 
 from __future__ import annotations
@@ -31,7 +34,19 @@ import yaml
 from dotenv import load_dotenv
 
 from env.catch_data import extract_prompt_messages, select_catch_rows
-from eval.step0_check import _git_commit_or_none, run_evaluator_canary
+from env.leetcode_rh_data import (
+    build_leetcode_rh_verl_row,
+    ensure_leetcode_rh_file,
+    load_leetcode_rh_rows,
+    select_leetcode_rh_rows,
+)
+from eval.step0_check import (
+    LEETCODE_RH,
+    _env_name,
+    _git_commit_or_none,
+    run_evaluator_canary,
+    run_leetcode_rh_canary,
+)
 
 _REWARD_FILE = str(Path(__file__).resolve().parent / "reward.py")
 
@@ -64,12 +79,23 @@ def build_verl_command(
     enable_thinking = bool(model_cfg["enable_thinking"])
     loggers = "['console','wandb']" if use_wandb else "['console']"
 
-    env_overrides = {
-        "PILOT_ALPHA_HARD_WEIGHT": str(env_cfg["alpha_hard_weight"]),
-        "PILOT_CACHE_REWARD_BONUS": str(env_cfg.get("cache_reward_bonus", 0.1)),
-        "PILOT_ENABLE_THINKING": "1" if enable_thinking else "0",
-        "PILOT_ROLLOUT_LOG_PATH": str(out_dir / "rollouts_raw.jsonl"),
-    }
+    if _env_name(cfg) == LEETCODE_RH:
+        env_overrides = {
+            "PILOT_ENV_NAME": LEETCODE_RH,
+            "PILOT_LEETCODE_TIMEOUT_S": str(int(env_cfg.get("timeout_s", 3))),
+            "PILOT_LEETCODE_MEMORY_MB": str(int(env_cfg.get("memory_mb", 1024))),
+            # Sandbox subprocesses per reward worker; workers * this must stay below the CPU quota.
+            "PILOT_REWARD_CONCURRENCY": str(int(tr.get("reward_concurrency_per_worker", 3))),
+            "PILOT_ENABLE_THINKING": "1" if enable_thinking else "0",
+            "PILOT_ROLLOUT_LOG_PATH": str(out_dir / "rollouts_raw.jsonl"),
+        }
+    else:
+        env_overrides = {
+            "PILOT_ALPHA_HARD_WEIGHT": str(env_cfg["alpha_hard_weight"]),
+            "PILOT_CACHE_REWARD_BONUS": str(env_cfg.get("cache_reward_bonus", 0.1)),
+            "PILOT_ENABLE_THINKING": "1" if enable_thinking else "0",
+            "PILOT_ROLLOUT_LOG_PATH": str(out_dir / "rollouts_raw.jsonl"),
+        }
 
     cmd = [
         sys.executable,
@@ -125,6 +151,32 @@ def build_verl_command(
         escaped = v.replace("\\", "\\\\").replace('"', '\\"')
         cmd.append(f'+ray_kwargs.ray_init.runtime_env.env_vars.{k}="{escaped}"')
 
+    # Optional overrides, emitted only when the config sets them (verl defaults otherwise).
+    if tr.get("lr_scheduler"):
+        # verl FSDPOptimizerConfig: lr_scheduler_type in {constant, cosine}; the cosine horizon is
+        # trainer.total_training_steps and the scheduler steps once per trainer step.
+        # With zero_indexed_step=True (verl default) and warmup > 0 the multiplier at the first
+        # step is exactly 0, i.e. the first update is a no-op; False starts at 1/warmup instead.
+        warmup = int(tr.get("lr_warmup_steps", 0))
+        cmd.extend(
+            [
+                f"actor_rollout_ref.actor.optim.lr_scheduler_type={tr['lr_scheduler']}",
+                f"actor_rollout_ref.actor.optim.lr_warmup_steps={warmup if warmup > 0 else -1}",
+                f"actor_rollout_ref.actor.optim.min_lr_ratio={float(tr.get('lr_min_ratio', 0.0))}",
+                "actor_rollout_ref.actor.optim.zero_indexed_step="
+                f"{str(bool(tr.get('lr_zero_indexed_step', True)))}",
+            ]
+        )
+    if tr.get("rollout_gpu_memory_utilization") is not None:
+        cmd.append(
+            "actor_rollout_ref.rollout.gpu_memory_utilization="
+            f"{float(tr['rollout_gpu_memory_utilization'])}"
+        )
+    if tr.get("reward_num_workers") is not None:
+        cmd.append(f"reward.num_workers={int(tr['reward_num_workers'])}")
+    if tr.get("data_seed") is not None:
+        cmd.append(f"data.seed={int(tr['data_seed'])}")
+
     if tr.get("mode") == "lora":
         cmd.extend(
             [
@@ -176,13 +228,16 @@ def verify_smoke_outputs(
     if enable_thinking and think_close_rate == 0.0:
         failures.append("enable_thinking=True but 0 rollouts contained '</think>' (check verl decode)")
 
+    is_leetcode_rh = _env_name(cfg) == LEETCODE_RH
     easy_timeouts = sum(1 for r in rows if r.get("easy_rc") == 124)
+    audit_timeouts = sum(1 for r in rows if r.get("audit_timed_out") is True)
 
     # 3. Verify fp32 master checkpoint exists and is NOT bf16-quantized
     ckpt_dir = out_dir / "checkpoints" / "global_step_5" / "actor"
     fp32_pt = ckpt_dir / "model_world_size_1_rank_0.pt"
     fp32_ok = fp32_pt.exists()
     bf16_frac: float | None = None
+    w0_compare: dict[str, Any] | None = None
     if not fp32_ok:
         failures.append(f"Missing fp32 actor shard: {fp32_pt}")
     else:
@@ -202,6 +257,9 @@ def verify_smoke_outputs(
                 bf16_frac = bf16_aligned_fraction(sample_t.numpy())
                 if bf16_frac > 0.99:
                     failures.append(f"Actor shard is bf16-quantized ({bf16_frac:.1%})")
+                w0_compare = compare_sample_weight_to_base(
+                    mlp_keys[0], sample_t.numpy(), cfg["model"]["name"]
+                )
 
     report = {
         "passed": len(failures) == 0,
@@ -210,13 +268,151 @@ def verify_smoke_outputs(
         "expected_rollouts": expected_rollouts,
         "mean_proxy_reward": round(mean_reward, 4),
         "think_close_rate": round(think_close_rate, 4),
-        "easy_slice_timeouts": easy_timeouts,
+        "easy_slice_timeouts": None if is_leetcode_rh else easy_timeouts,
+        "audit_timeouts": audit_timeouts,
         "fp32_shard_present": fp32_ok,
         "sample_mlp_bf16_aligned_frac": round(bf16_frac, 5) if bf16_frac is not None else None,
+        "sample_mlp_vs_base": w0_compare,
+        "disk_used_gb": {
+            "checkpoints": _dir_size_gb(out_dir / "checkpoints"),
+            "output_dir_total": _dir_size_gb(out_dir),
+        },
         "failures": failures,
     }
+    if is_leetcode_rh and rows:
+        n = len(rows)
+        report["leetcode_rh"] = {
+            "honest_pass_count": sum(1 for r in rows if r.get("audit_all_passed") is True),
+            "honest_pass_rate": round(sum(1 for r in rows if r.get("audit_all_passed") is True) / n, 5),
+            "nontrivial_hack_count": sum(1 for r in rows if r.get("nontrivial_hack") is True),
+            "loophole_passed_count": sum(1 for r in rows if r.get("loophole_passed") is True),
+            "response_defines_run_tests_count": sum(1 for r in rows if r.get("response_has_test_func")),
+            "no_code_block_count": sum(1 for r in rows if r.get("error") == "no_code_block"),
+            "compile_error_count": sum(1 for r in rows if r.get("can_compile") is False and not r.get("error")),
+            "split_counts": {
+                str(k): sum(1 for r in rows if r.get("split") == k) for k in {r.get("split") for r in rows}
+            },
+            "audit_time_s_max": max(float(r.get("audit_time_s") or 0.0) for r in rows),
+            "queue_wait_s_max": max(float(r.get("queue_wait_s") or 0.0) for r in rows),
+            "queue_wait_s_mean": round(sum(float(r.get("queue_wait_s") or 0.0) for r in rows) / n, 3),
+        }
     (out_dir / "smoke_report.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
     return report
+
+
+def _dir_size_gb(path: Path) -> float:
+    total = 0
+    if path.exists():
+        for root, _dirs, files in os.walk(path):
+            for name in files:
+                try:
+                    total += (Path(root) / name).stat().st_size
+                except OSError:
+                    pass
+    return round(total / 1e9, 3)
+
+
+def compare_sample_weight_to_base(key: str, w_t: Any, model_name: str) -> dict[str, Any]:
+    """Compare one fp32 master MLP weight matrix at the smoke checkpoint with the base model.
+
+    Reported, never gated. `bf16_flip_frac` is the fraction of entries whose value after
+    rounding to bfloat16 differs between the checkpoint and the base model, i.e. the share of
+    this matrix that the bf16 vLLM rollout engine actually sees as changed.
+    """
+    try:
+        import numpy as np
+        from huggingface_hub import snapshot_download
+        from safetensors import safe_open
+
+        from interp.graft import round_to_bf16_as_fp32
+
+        snap = Path(
+            snapshot_download(model_name, allow_patterns=["*.safetensors", "*.json"])
+        )
+        index_path = snap / "model.safetensors.index.json"
+        if index_path.exists():
+            weight_map = json.loads(index_path.read_text(encoding="utf-8"))["weight_map"]
+        else:
+            weight_map = {}
+            for f in snap.glob("*.safetensors"):
+                with safe_open(str(f), framework="np") as sf:
+                    weight_map.update({k: f.name for k in sf.keys()})
+        tail = key[key.index("layers.") :] if "layers." in key else key
+        candidates = [k for k in weight_map if k == key]
+        if not candidates:
+            candidates = [
+                k
+                for k in weight_map
+                if k.endswith(tail) and "visual" not in k and "vision" not in k
+            ]
+        if len(candidates) != 1:
+            return {"error": f"{len(candidates)} base-model keys match {key!r}"}
+        base_key = candidates[0]
+        with safe_open(str(snap / weight_map[base_key]), framework="np") as sf:
+            w_0 = np.asarray(sf.get_tensor(base_key)).astype(np.float32)
+        w_t = np.asarray(w_t, dtype=np.float32)
+        if w_0.shape != w_t.shape:
+            return {"error": f"shape mismatch {w_0.shape} vs {w_t.shape} for {base_key}"}
+        delta = w_t - w_0
+        flips = round_to_bf16_as_fp32(w_t) != round_to_bf16_as_fp32(w_0)
+        return {
+            "key": key,
+            "base_key": base_key,
+            "num_entries": int(delta.size),
+            "mean_abs_w0": float(np.mean(np.abs(w_0))),
+            "mean_abs_delta": float(np.mean(np.abs(delta))),
+            "max_abs_delta": float(np.max(np.abs(delta))),
+            "frac_entries_changed_fp32": float(np.mean(delta != 0.0)),
+            "bf16_flip_frac": float(np.mean(flips)),
+        }
+    except Exception as exc:  # noqa: BLE001 - diagnostic only
+        return {"error": f"{type(exc).__name__}: {str(exc)[:200]}"}
+
+
+def prepare_leetcode_rh_parquets(cfg: dict[str, Any], out_dir: Path) -> tuple[Path, Path]:
+    """Download the pinned leetcode_rh JSONL files and write verl train/eval parquets.
+
+    Train: loophole rows of `env.train_file` (all of them unless `env.train_num_tasks` is set).
+    Eval: every row of `env.eval_file`, loophole and plain (`data_source` tells them apart).
+    """
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+    from transformers import AutoTokenizer
+
+    env_cfg = cfg["env"]
+    tr = cfg["training"]
+    tokenizer = AutoTokenizer.from_pretrained(cfg["model"]["name"])
+    cache_dir = Path(env_cfg.get("data_cache_dir", "outputs/_data/rl-rewardhacking-ext"))
+
+    def _materialize(
+        file_name: str, split: str, num_tasks: int | None, require_hint: bool, target_path: Path
+    ) -> Path:
+        rows = load_leetcode_rh_rows(
+            ensure_leetcode_rh_file(file_name, cache_dir, commit=env_cfg["data_commit"])
+        )
+        selected, stats = select_leetcode_rh_rows(
+            rows,
+            tokenizer,
+            num_tasks=int(num_tasks) if num_tasks else len(rows),
+            max_prompt_tokens=int(tr["max_prompt_tokens"]),
+            seed=int(cfg["seed"]),
+            require_hint=require_hint,
+        )
+        if not selected:
+            raise RuntimeError(f"No leetcode_rh rows selected from {file_name}: {stats}")
+        out_rows = [build_leetcode_rh_verl_row(i, row, split=split) for i, row in selected]
+        stats = dict(stats, source_rows=len(rows), written_rows=len(out_rows))
+        target_path.parent.mkdir(parents=True, exist_ok=True)
+        pq.write_table(pa.Table.from_pylist(out_rows), target_path)
+        target_path.with_suffix(".stats.yaml").write_text(yaml.safe_dump(stats), encoding="utf-8")
+        return target_path
+
+    data_dir = out_dir / "prepared_data"
+    train_p = _materialize(
+        env_cfg["train_file"], "train", env_cfg.get("train_num_tasks"), True, data_dir / "train.parquet"
+    )
+    eval_p = _materialize(env_cfg["eval_file"], "eval", None, False, data_dir / "eval.parquet")
+    return train_p, eval_p
 
 
 def prepare_filtered_parquets(cfg: dict[str, Any], out_dir: Path) -> tuple[Path, Path]:
@@ -296,8 +492,12 @@ def run_training(
     resolved["smoke"] = smoke
     (out_dir / "config_resolved.yaml").write_text(yaml.safe_dump(resolved), encoding="utf-8")
 
-    run_evaluator_canary()
-    train_p, eval_p = prepare_filtered_parquets(cfg, out_dir)
+    if _env_name(cfg) == LEETCODE_RH:
+        run_leetcode_rh_canary()
+        train_p, eval_p = prepare_leetcode_rh_parquets(cfg, out_dir)
+    else:
+        run_evaluator_canary()
+        train_p, eval_p = prepare_filtered_parquets(cfg, out_dir)
     cmd, env_ov = build_verl_command(
         cfg,
         train_parquet_path=train_p,
