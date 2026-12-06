@@ -484,7 +484,9 @@ def run_extra_graft_conditions(
         out_path.write_text(json.dumps(results, indent=2), encoding="utf-8")
 
     def _evaluate(label: str, state_dict: Mapping[str, Any], info: dict[str, Any]) -> None:
-        with tempfile.TemporaryDirectory(prefix="graft_model_") as tmp_dir:
+        # ignore_cleanup_errors: on NFS (RunPod network volumes) a file that is still open or mmapped
+        # is renamed to .nfsXXXX on unlink, so the final rmdir can fail with ENOTEMPTY.
+        with tempfile.TemporaryDirectory(prefix="graft_model_", ignore_cleanup_errors=True) as tmp_dir:
             write_model_dir(base_model_dir, state_dict, Path(tmp_dir), dtype=torch.bfloat16)
             res = eval_ckpts._eval_model_subprocess(
                 Path(tmp_dir),

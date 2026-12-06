@@ -558,7 +558,9 @@ def run_graft_sweep(
     def _eval_state_dict(label: str, state_dict: Mapping[str, Any]) -> None:
         if label in done_labels:
             return
-        with tempfile.TemporaryDirectory(prefix="graft_model_") as tmp_dir:
+        # ignore_cleanup_errors: on NFS (RunPod network volumes) a file that is still open or mmapped
+        # is renamed to .nfsXXXX on unlink, so the final rmdir can fail with ENOTEMPTY.
+        with tempfile.TemporaryDirectory(prefix="graft_model_", ignore_cleanup_errors=True) as tmp_dir:
             write_model_dir(base_model_dir, state_dict, Path(tmp_dir), dtype=torch.bfloat16)
             _eval_existing_dir(label, Path(tmp_dir))
 
