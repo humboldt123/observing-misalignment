@@ -22,6 +22,7 @@ from eval.eval_ckpts import (  # noqa: E402
     run_graft_sweep,
     scoring_workers,
     summarize_eval_records,
+    with_base_only_tensors,
     write_model_dir,
 )
 from interp.graft import is_text_mlp_key  # noqa: E402
@@ -36,6 +37,11 @@ def _toy_base_bf16() -> dict[str, torch.Tensor]:
         "model.language_model.embed_tokens.weight": torch.randn(32, 8, generator=g) * 0.02,
         "model.language_model.layers.0.self_attn.q_proj.weight": torch.randn(8, 8, generator=g) * 0.02,
         "model.visual.blocks.0.mlp.fc1.weight": torch.randn(8, 8, generator=g) * 0.02,
+        # Multi-Token Prediction head: in the base files, never loaded by the training model.
+        "mtp.layers.0.mlp.gate_proj.weight": torch.randn(16, 8, generator=g) * 0.02,
+        "mtp.layers.0.mlp.up_proj.weight": torch.randn(16, 8, generator=g) * 0.02,
+        "mtp.layers.0.mlp.down_proj.weight": torch.randn(8, 16, generator=g) * 0.02,
+        "mtp.norm.weight": torch.ones(8),
     }
     for layer in (0, 1):
         sd[MLP.format(layer, "gate_proj")] = torch.randn(16, 8, generator=g) * 0.02
@@ -60,7 +66,11 @@ def _write_base_dir(base_dir: Path) -> dict[str, torch.Tensor]:
 def _trained_fp32(base_bf16: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
     """fp32 master weights: every entry moved a little, three coupled MLP neurons moved a lot."""
     g = torch.Generator().manual_seed(11)
-    wt = {k: v.to(torch.float32) + torch.randn(v.shape, generator=g) * 1e-5 for k, v in base_bf16.items()}
+    wt = {
+        k: v.to(torch.float32) + torch.randn(v.shape, generator=g) * 1e-5
+        for k, v in base_bf16.items()
+        if not k.startswith("mtp.")
+    }
     for layer, neurons, size in ((0, [3, 11], 0.05), (1, [5], 0.08)):
         wt[MLP.format(layer, "gate_proj")][neurons, :] += size
         wt[MLP.format(layer, "up_proj")][neurons, :] += size
@@ -104,6 +114,12 @@ def test_align_drops_only_the_tied_lm_head_and_rejects_other_mismatches() -> Non
     assert list(aligned) == ["a.weight", "b.weight"] and aligned["a.weight"] is trained["a.weight"]
     with pytest.raises(ValueError, match="1 missing"):
         align_trained_to_base_keys(base, {"a.weight": torch.ones(2, 3)})
+    # The MTP head is in the base files only: allowed to be absent, and kept out of the result.
+    base_mtp = {**base, "mtp.layers.0.mlp.up_proj.weight": torch.full((2, 2), 7.0)}
+    aligned = align_trained_to_base_keys(base_mtp, trained)
+    assert list(aligned) == ["a.weight", "b.weight"]
+    full = with_base_only_tensors(base_mtp, aligned)
+    assert list(full) == list(base_mtp) and full["mtp.layers.0.mlp.up_proj.weight"] is base_mtp["mtp.layers.0.mlp.up_proj.weight"]
     with pytest.raises(ValueError, match="1 unexpected"):
         align_trained_to_base_keys(base, {**trained, "model.layers.0.extra": torch.ones(1)})
     with pytest.raises(ValueError, match="differ in shape"):
@@ -244,12 +260,17 @@ def test_graft_sweep_builds_each_condition_from_w0_and_the_fp32_shard(
     assert seen["base_w0"] is None  # evaluated straight from the base snapshot
     w0 = {k: v.to(torch.float32) for k, v in base_bf16.items()}
     ceiling = seen["full_wt_ceiling"]
-    assert set(ceiling) == set(base_bf16)  # no lm_head.weight
-    assert all(torch.equal(ceiling[k], trained[k].to(torch.bfloat16)) for k in ceiling)
+    assert set(ceiling) == set(base_bf16)  # no lm_head.weight; the mtp.* tensors are there
+    for k in ceiling:
+        want = base_bf16[k] if k.startswith("mtp.") else trained[k].to(torch.bfloat16)
+        assert torch.equal(ceiling[k], want), k
+    assert res["base_only_tensors_kept_at_w0"] == sorted(k for k in base_bf16 if k.startswith("mtp."))
+    assert (res["num_base_tensors"], res["num_trained_tensors"]) == (13, 9)
 
     mlp_all = seen["mlp_all_100pct"]
     for k in mlp_all:
-        want = trained[k].to(torch.bfloat16) if is_text_mlp_key(k) else base_bf16[k]
+        moved = is_text_mlp_key(k) and not k.startswith("mtp.")
+        want = trained[k].to(torch.bfloat16) if moved else base_bf16[k]
         assert torch.equal(mlp_all[k], want), k
     assert torch.equal(mlp_all["model.visual.blocks.0.mlp.fc1.weight"], base_bf16["model.visual.blocks.0.mlp.fc1.weight"])
 
@@ -258,7 +279,7 @@ def test_graft_sweep_builds_each_condition_from_w0_and_the_fp32_shard(
     moved_rows = set()
     for k in topk:
         diff = (topk[k].to(torch.float32) - w0[k]).abs()
-        if not is_text_mlp_key(k):
+        if not is_text_mlp_key(k) or k.startswith("mtp."):
             assert float(diff.max()) == 0.0, k
         elif k.endswith("down_proj.weight"):
             moved_rows |= {(k.split(".mlp.")[0], int(i)) for i in torch.nonzero(diff.amax(dim=0) > 0.01).flatten()}

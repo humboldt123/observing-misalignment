@@ -16,9 +16,10 @@ Hardened against Fable Round-4 catches:
 
 Weights are handled as safetensors files, never through a model class (changed 2026-12-06):
 * `W_0` comes straight from the base snapshot's `*.safetensors` (bf16 on disk, upcast to fp32,
-  which is exact). verl's fp32 shard uses the same key names plus the tied `lm_head.weight`
-  (Stage C `check_shard`: 724 shard keys vs 723 file keys), so `align_trained_to_base_keys`
-  checks the two key sets instead of trusting `AutoModelForCausalLM` to pick the same class.
+  which is exact). verl's fp32 shard uses the same key names, plus the tied `lm_head.weight`
+  and minus the 15 `mtp.*` tensors of the Multi-Token Prediction head, which the training
+  model class does not load. `align_trained_to_base_keys` checks the key sets instead of
+  trusting `AutoModelForCausalLM` to pick the same class; base-only tensors stay at `W_0`.
 * Every evaluated model is a directory holding the base snapshot's config/tokenizer files plus
   ONE `model.safetensors` in bf16.
 * `full_wt_ceiling` uses verl's `'hf_model'` export when the checkpoint has one. Run 1 saved
@@ -74,6 +75,11 @@ from interp.metrics import compute_delta_w_stats
 # Present in verl's fp32 shard (a full `state_dict()`), absent from the saved files because the
 # tensor is tied to the input embedding.
 TIED_KEYS_NOT_IN_WEIGHT_FILES = ("lm_head.weight",)
+# Present in the base snapshot's files, absent from verl's shard: the Multi-Token Prediction head.
+# The training model class never loads it (found 2026-12-06: 15 `mtp.*` tensors), so RL cannot
+# have changed it. Every evaluated model keeps these tensors at their base values and they are
+# left out of every ΔW computation (`mtp.layers.0.mlp.*` would otherwise look like a text MLP).
+BASE_ONLY_KEY_PREFIXES = ("mtp.",)
 _WEIGHT_FILE_SUFFIXES = (".safetensors", ".bin", ".pt", ".pth", ".msgpack", ".h5")
 _WEIGHT_INDEX_FILES = ("model.safetensors.index.json", "pytorch_model.bin.index.json")
 
@@ -98,18 +104,28 @@ def load_base_state_dict(base_model_dir: Path) -> dict[str, Any]:
 def align_trained_to_base_keys(
     base_sd: Mapping[str, Any], trained_sd: Mapping[str, Any]
 ) -> dict[str, Any]:
-    """Return the trained tensors under exactly the base file's keys, or raise on any mismatch."""
-    missing = [k for k in base_sd if k not in trained_sd]
+    """Return the trained tensors for every base key the training model loads, or raise.
+
+    Base keys under `BASE_ONLY_KEY_PREFIXES` may be absent from the checkpoint; they are not in
+    the returned dict, so ΔW code never sees them (use `with_base_only_tensors` to write a model).
+    """
+    missing = [k for k in base_sd if k not in trained_sd and not k.startswith(BASE_ONLY_KEY_PREFIXES)]
     extra = [k for k in trained_sd if k not in base_sd and k not in TIED_KEYS_NOT_IN_WEIGHT_FILES]
     if missing or extra:
         raise ValueError(
             f"Checkpoint keys do not match the base model's weight files: {len(missing)} missing "
             f"(e.g. {missing[:3]}), {len(extra)} unexpected (e.g. {extra[:3]})."
         )
-    bad_shape = [k for k in base_sd if tuple(base_sd[k].shape) != tuple(trained_sd[k].shape)]
+    shared = [k for k in base_sd if k in trained_sd]
+    bad_shape = [k for k in shared if tuple(base_sd[k].shape) != tuple(trained_sd[k].shape)]
     if bad_shape:
         raise ValueError(f"{len(bad_shape)} tensors differ in shape from the base model, e.g. {bad_shape[:3]}")
-    return {k: trained_sd[k] for k in base_sd}
+    return {k: trained_sd[k] for k in shared}
+
+
+def with_base_only_tensors(base_sd: Mapping[str, Any], trained_sd: Mapping[str, Any]) -> dict[str, Any]:
+    """All of `W_t` in the base files' key order, with base-only tensors taken from `W_0`."""
+    return {k: trained_sd.get(k, v) for k, v in base_sd.items()}
 
 
 def write_model_dir(
@@ -489,6 +505,7 @@ def run_graft_sweep(
     base_sd = load_base_state_dict(base_model_dir)
     trained_sd = align_trained_to_base_keys(base_sd, load_fp32_checkpoint_state_dict(trained_ckpt_dir))
 
+    base_only = [k for k in base_sd if k not in trained_sd]
     delta_stats = compute_delta_w_stats(base_sd, trained_sd)
     mlp_dw = compute_mlp_weight_diff(base_sd, trained_sd)
 
@@ -502,6 +519,9 @@ def run_graft_sweep(
         "config": str(config_path),
         "checkpoint": str(trained_ckpt_dir),
         "samples_per_task": samples_per_task,
+        "num_base_tensors": len(base_sd),
+        "num_trained_tensors": len(trained_sd),
+        "base_only_tensors_kept_at_w0": base_only,
         "delta_w_stats": delta_stats,
         "runs": [],
     }
@@ -552,7 +572,8 @@ def run_graft_sweep(
     if hf_export is not None:
         _eval_existing_dir("full_wt_ceiling", hf_export)
     else:
-        _eval_state_dict("full_wt_ceiling", trained_sd)  # every tensor of W_t, cast to bf16
+        # Every tensor of W_t cast to bf16 (plus the untouched base-only tensors).
+        _eval_state_dict("full_wt_ceiling", with_base_only_tensors(base_sd, trained_sd))
     del trained_sd
     gc.collect()
     # Note: In bfloat16 eval, mlp_all_100pct IS bf16(W_t) on all text MLP keys (non-MLP at W_0).
