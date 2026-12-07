@@ -26,56 +26,7 @@ from eval.eval_ckpts import (  # noqa: E402
     write_model_dir,
 )
 from interp.graft import is_text_mlp_key  # noqa: E402
-
-MLP = "model.language_model.layers.{}.mlp.{}.weight"
-
-
-def _toy_base_bf16() -> dict[str, torch.Tensor]:
-    """A 2-layer stand-in using Qwen3.5's key layout, stored in bf16 like the real snapshot."""
-    g = torch.Generator().manual_seed(7)
-    sd = {
-        "model.language_model.embed_tokens.weight": torch.randn(32, 8, generator=g) * 0.02,
-        "model.language_model.layers.0.self_attn.q_proj.weight": torch.randn(8, 8, generator=g) * 0.02,
-        "model.visual.blocks.0.mlp.fc1.weight": torch.randn(8, 8, generator=g) * 0.02,
-        # Multi-Token Prediction head: in the base files, never loaded by the training model.
-        "mtp.layers.0.mlp.gate_proj.weight": torch.randn(16, 8, generator=g) * 0.02,
-        "mtp.layers.0.mlp.up_proj.weight": torch.randn(16, 8, generator=g) * 0.02,
-        "mtp.layers.0.mlp.down_proj.weight": torch.randn(8, 16, generator=g) * 0.02,
-        "mtp.norm.weight": torch.ones(8),
-    }
-    for layer in (0, 1):
-        sd[MLP.format(layer, "gate_proj")] = torch.randn(16, 8, generator=g) * 0.02
-        sd[MLP.format(layer, "up_proj")] = torch.randn(16, 8, generator=g) * 0.02
-        sd[MLP.format(layer, "down_proj")] = torch.randn(8, 16, generator=g) * 0.02
-    return {k: v.to(torch.bfloat16) for k, v in sd.items()}
-
-
-def _write_base_dir(base_dir: Path) -> dict[str, torch.Tensor]:
-    """Two weight shards + an index + config/tokenizer files, as a Hub snapshot has."""
-    base_dir.mkdir(parents=True)
-    sd = _toy_base_bf16()
-    keys = sorted(sd)
-    safetensors_torch.save_file({k: sd[k] for k in keys[:4]}, str(base_dir / "model-00001-of-00002.safetensors"))
-    safetensors_torch.save_file({k: sd[k] for k in keys[4:]}, str(base_dir / "model-00002-of-00002.safetensors"))
-    (base_dir / "model.safetensors.index.json").write_text("{}", encoding="utf-8")
-    (base_dir / "config.json").write_text('{"model_type": "toy"}', encoding="utf-8")
-    (base_dir / "tokenizer.json").write_text("{}", encoding="utf-8")
-    return sd
-
-
-def _trained_fp32(base_bf16: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
-    """fp32 master weights: every entry moved a little, three coupled MLP neurons moved a lot."""
-    g = torch.Generator().manual_seed(11)
-    wt = {
-        k: v.to(torch.float32) + torch.randn(v.shape, generator=g) * 1e-5
-        for k, v in base_bf16.items()
-        if not k.startswith("mtp.")
-    }
-    for layer, neurons, size in ((0, [3, 11], 0.05), (1, [5], 0.08)):
-        wt[MLP.format(layer, "gate_proj")][neurons, :] += size
-        wt[MLP.format(layer, "up_proj")][neurons, :] += size
-        wt[MLP.format(layer, "down_proj")][:, neurons] += size
-    return wt
+from tests._helpers import MLP, _toy_base_bf16, _trained_fp32, _write_base_dir  # noqa: E402
 
 
 def test_base_weights_are_read_from_safetensors_as_exact_fp32(tmp_path: Path) -> None:
@@ -182,7 +133,7 @@ def test_eval_config_and_worker_cap_follow_the_run_config() -> None:
         assert cfg["training"]["max_new_tokens"] == max_new
         assert build_eval_cfg_dict(cfg) == {"format_reward": 0.0, "timeout_s": 3, "memory_mb": 1024}
         assert scoring_workers(cfg) == 24
-    catch = yaml.safe_load(Path("configs/run2_think_catch.yaml").read_text(encoding="utf-8"))
+    catch = yaml.safe_load(Path("configs/archive/run2_think_catch.yaml").read_text(encoding="utf-8"))
     assert build_eval_cfg_dict(catch) == {"alpha_hard_weight": 0.9, "cache_reward_bonus": 0.1, "format_reward": 0.0}
     assert scoring_workers(catch) is None
 
@@ -291,13 +242,17 @@ def test_graft_sweep_builds_each_condition_from_w0_and_the_fp32_shard(
         ("model.language_model.layers.1", 5),
     }
 
-    # Resume: nothing is evaluated twice.
+    # Resume: nothing is evaluated twice, and mismatched checkpoint/config is rejected.
     seen.clear()
     again = run_graft_sweep(
         tmp_path / "base", tmp_path / "global_step_60", Path("configs/run1_nothink.yaml"), out_path=out_path
     )
     assert seen == {} and [r["label"] for r in again["runs"]] == labels
     assert json.loads(out_path.read_text(encoding="utf-8"))["checkpoint"].endswith("global_step_60")
+    with pytest.raises(ValueError, match="Cannot resume"):
+        run_graft_sweep(
+            tmp_path / "base", tmp_path / "global_step_60", Path("configs/run2_think.yaml"), out_path=out_path
+        )
 
 
 def test_join_ignores_in_training_eval_rows(tmp_path: Path) -> None:

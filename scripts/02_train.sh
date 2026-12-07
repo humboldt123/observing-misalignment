@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# leetcode_rh fallback (DESIGN §4 rung 2).
+# GRPO training entrypoint for `leetcode_rh`.
 #   bash scripts/02_train.sh [--smoke-only] [config]     (default config: Run 1, thinking OFF)
-# configs/run2_think.yaml is the thinking-ON arm; configs/run2_think_catch.yaml is the retired
-# CATCH-RL config. On the pod, use scripts/02b_run1_detached.sh for a full run.
+# `configs/run2_think.yaml` is the thinking-ON arm; retired CATCH configs live under `configs/archive/`.
+# For detached RunPod execution with hang/idle guards, use `scripts/pod/run_detached.sh`.
 set -euo pipefail
 
 SMOKE=""

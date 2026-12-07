@@ -1,6 +1,5 @@
 # Pilot Design Spec: "How the Hill Gets Climbed"
 
-*Repo location:* `/Users/vish/Documents/Programming/how_the_hill_gets_climbed/pilot`
 *Target budget:* ~$100–$150 (1 rented RunPod H200) | *Target model:* `Qwen/Qwen3.5-4B`
 
 This is a **single-purpose, disposable pilot** designed to validate the core experimental loop before scaling to the full BlueDot Rapid Grant repo. Every decision below is explicitly justified—and incorporates technical audit catches—so any engineer or coding agent preserves what is load-bearing.

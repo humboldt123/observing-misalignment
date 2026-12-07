@@ -8,7 +8,7 @@
 #
 # 4a/4b/4d read files only (CPU). 4c loads each graft condition into vLLM (GPU).
 # The CoT judge (4b) runs only for a thinking-ON run, with ANTHROPIC_API_KEY set and
-# SKIP_COT_JUDGE unset. Vish runs it locally on training_rollouts_joined.jsonl, not on the pod.
+# SKIP_COT_JUDGE unset (typically run locally on training_rollouts_joined.jsonl rather than on the GPU pod).
 set -euo pipefail
 
 CONFIG="${1:?Usage: $0 <config.yaml> <base_model_dir> <global_step_dir>}"

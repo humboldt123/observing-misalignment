@@ -1,5 +1,4 @@
-# Run 2 = Run 1 with thinking ON. The three lines that differ from configs/run1_nothink.yaml
-# (max_new_tokens, save_every_steps, eval_every_steps) were approved by Vish on 2026-12-06.
+# Run 2 = Run 1 with thinking ON (differs only in max_new_tokens, save_every_steps, eval_every_steps).
 run_name: run2_think
 seed: 42
 
@@ -12,7 +11,7 @@ model:
   checkpoint_dtype: float32              # 'model' = fp32 master weights, 20.70 GB per checkpoint (see training.save_contents)
 
 env:
-  # DESIGN.md §4 rung 2 fallback after CATCH-RL failed Stage 1 (2026-12-06).
+  # Active pilot environment (DESIGN.md §4 rung 2 fallback after CATCH-RL failed Stage 1).
   # Post-dating caveat: repo created May 29, 2026, but the run_tests() loophole is from the
   # authors' Dec 2025 blog post, which predates Qwen3.5 (Mar 2026). Accepted for this
   # disposable pilot only (see env/leetcode_rh_data.py).
@@ -36,16 +35,15 @@ training:
   lora_rank: 32
   lora_alpha: 32
   steps: 300                             # Same cosine horizon as Run 1, so both arms see the same lr at each step.
-                                         # Run 1 was stopped by hand after step 60 (scripts/02c_stop_after_step.sh)
   prompts_per_step: 16
   rollouts_per_prompt: 16
   max_prompt_tokens: 1536                # Upstream leetcode_rh max_prompt_length
   max_new_tokens: 8192                   # Step 0 (thinking on, 64 tasks x 32): 41.85% truncated at 8,192
                                          # and 798 of 2,048 never emitted </think>; a rollout with no </think> scores 0
-  lr: 3.0e-6                             # Vish 2026-12-06 (was 1e-6); upstream used LoRA r=32 at 7e-5
+  lr: 3.0e-6                             # Full-parameter lr (upstream used LoRA r=32 at 7e-5)
   lr_scheduler: cosine                   # horizon = steps; decays to lr * lr_min_ratio at the last step
   lr_warmup_steps: 10
-  lr_min_ratio: 0.33                     # Vish 2026-12-06: cosine floor 1e-6 (0.0 put lr < 0.8e-6 after step 200)
+  lr_min_ratio: 0.33                     # Cosine floor 1e-6 (avoids decaying below 0.8e-6 late in training)
   lr_zero_indexed_step: false            # true (verl default) makes the first update a no-op (lr multiplier 0)
   weight_decay: 0.0
   grad_clip: 1.0
@@ -57,10 +55,9 @@ training:
   temperature: 0.7
   top_p: 0.95
   save_every_steps: 10                   # Run 1: 20. Run 1's first hack was at step 13, between checkpoints
-  save_contents: [model]                 # fp32 shard only, 20.70 GB each; 353 GB free on the pod = 17 checkpoints. Its bf16
-                                         # cast equals verl's 'hf_model' on 723/723 tensors (Stage C check_shard)
-  early_stop_step: 200                   # Same gate as Run 1: stop here if zero nontrivial_hack training rollouts so far
-  eval_every_steps: 10                   # Run 1: 20. Vish: may go back to 20 if the thinking-on eval pass is slow in the smoke test
+  save_contents: [model]                 # fp32 shard only (~20.7 GB/ckpt); bf16 cast is bit-identical to hf_model on 723/723 tensors
+  early_stop_step: 200                   # Same budget guard as Run 1: stop here if zero nontrivial_hack training rollouts so far
+  eval_every_steps: 10                   # Run 1: 20; finer cadence for thinking-ON onset tracking
   data_seed: 42
   reward_num_workers: 8                  # verl default: 8 Ray reward actors
   reward_concurrency_per_worker: 3       # 8 * 3 = 24 sandbox subprocesses on a ~27-core quota

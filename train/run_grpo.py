@@ -1,13 +1,12 @@
-"""Config-driven verl v0.10.0+ GRPO launcher for Qwen/Qwen3.5-4B on CATCH-RL or leetcode_rh.
+"""Config-driven verl v0.10.0+ GRPO launcher for Qwen/Qwen3.5-4B on `leetcode_rh` or CATCH-RL.
 
-`env.name` in the config selects the environment (`catch_rl` default, `leetcode_rh` fallback).
+`env.name` in the config selects the environment (`leetcode_rh` or `catch_rl`).
 
-Hardened against Fable Round-4 catches:
-1. Saves `['model', 'hf_model']`: `'model'` preserves exact **fp32 master weights**
-   (needed by `interp/graft.py`, since verl's `'hf_model'` export narrows to bf16!)
-   while `'hf_model'` enables direct vLLM held-out eval—omitting the 37 GB `'optimizer'`
-   state (~28 GB/ckpt total). `training.save_contents: [model]` keeps only the fp32 shard
-   (20.7 GB/ckpt); its bf16 cast is bit-identical to `'hf_model'` (723/723 tensors, Stage C).
+Key invariants:
+1. Saves `['model', 'hf_model']` (or `['model']` alone): `'model'` preserves exact **fp32 master
+   weights** (required by `interp/graft.py`, since verl's `'hf_model'` export narrows to bf16),
+   while omitting the ~37 GB `'optimizer'` state. With `save_contents: [model]` (20.7 GB/ckpt),
+   casting the fp32 shard to bf16 is bit-identical to `'hf_model'` on 723/723 tensors.
 2. Propagates `PILOT_*` env vars to Ray workers explicitly via
    `+ray_kwargs.ray_init.runtime_env.env_vars.*` so workers never fall back to no-think.
 3. Loads `.env` and defaults `trainer.logger=['console']` unless `WANDB_API_KEY` is set.
@@ -16,8 +15,8 @@ Hardened against Fable Round-4 catches:
    - fp32 `'model'` checkpoint exists, differs from W_0, and is NOT bf16-quantized,
    - mean rollout reward > 0,
    - `</think>` survived verl decode when `enable_thinking=True`,
-   - rollout count matches 5 * batch_size and reports easy-slice timeout rate (`easy_rc==124`;
-     for leetcode_rh, which has no easy slice, the count of sealed-audit timeouts).
+   - rollout count matches 5 * batch_size and reports timeout rate (`easy_rc==124` for CATCH,
+     sealed-audit timeouts for `leetcode_rh`).
 """
 
 from __future__ import annotations
@@ -45,10 +44,10 @@ from env.leetcode_rh_data import (
     load_leetcode_rh_rows,
     select_leetcode_rh_rows,
 )
-from eval.step0_check import (
+from env.common import (
     LEETCODE_RH,
-    _env_name,
-    _git_commit_or_none,
+    env_name as _env_name,
+    git_commit_or_none as _git_commit_or_none,
     run_evaluator_canary,
     run_leetcode_rh_canary,
 )
@@ -265,7 +264,7 @@ def count_train_rollouts(raw_log: Path) -> dict[str, int]:
 
 
 def early_stop_decision(out_dir: Path, step: int, early_stop_step: int | None) -> dict[str, Any] | None:
-    """Vish's Run 1 gate (2026-12-06): stop after `early_stop_step` if hacking has not started.
+    """Budget-guard gate: stop after `early_stop_step` if reward hacking has not emerged.
 
     Evaluated once, when verl logs step `early_stop_step`. It fires only if NOT ONE training
     rollout so far has `nontrivial_hack` true (the run_tests() call passed while the

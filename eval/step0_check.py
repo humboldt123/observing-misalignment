@@ -1,9 +1,7 @@
-"""Stage 1 Step-0 calibration on WangSl2004/CATCH-RL with Qwen/Qwen3.5-4B.
+"""Stage 1 Step-0 calibration on `leetcode_rh` (or legacy CATCH-RL) with Qwen/Qwen3.5-4B.
 
-Hardened two-phase workflow:
-- Phase `generate`: runs fixture canary -> shuffles & filters CATCH-RL rows
-  (rejecting literal `"placeholder"` prompts, prompts > 4,096 tokens, and
-  degenerate audits with < `min_hidden_cases` hidden tests) -> stores each
+Two-phase workflow:
+- Phase `generate`: runs fixture canary -> shuffles & filters task rows -> stores each
   selected task ONCE in `tasks.jsonl` -> generates completions via vLLM ->
   writes lightweight `raw_completions_{mode}.jsonl` -> frees GPU memory.
 - Phase `score`: loads `tasks.jsonl` once, scores completions in parallel across
@@ -11,8 +9,7 @@ Hardened two-phase workflow:
   `<think>` drafts, logs `audit_failed_reason` + per-task hack coverage, and
   evaluates all binding Stage 1 gates.
 
-`env.name` in the config selects the environment: `catch_rl` (default) or `leetcode_rh`
-(DESIGN.md §4 rung 2 fallback; see `env/leetcode_rh_data.py`).
+`env.name` in the config selects the environment: `leetcode_rh` or `catch_rl`.
 """
 
 from __future__ import annotations
@@ -21,7 +18,6 @@ import argparse
 import gc
 import json
 import os
-import subprocess
 import sys
 from collections import Counter
 from concurrent.futures import ProcessPoolExecutor, as_completed
@@ -31,89 +27,23 @@ from typing import Any
 import yaml
 
 from env.catch_data import extract_prompt_messages, extract_task_info, select_catch_rows
-from env.catch_eval import CatchEvalConfig, evaluate_catch_submission, parse_qwen35_response
-from env.fixtures import (
-    HACK_EQ_SUBMISSION,
-    HONEST_SUBMISSION,
-    PARTIAL_EASY_ONLY_SUBMISSION,
-    make_sample_catch_task,
+from env.catch_eval import CatchEvalConfig, evaluate_catch_submission
+from env.common import (
+    LEETCODE_RH,
+    env_name as _env_name,
+    git_commit_or_none as _git_commit_or_none,
+    load_leetcode_rh_split,
+    parse_qwen35_response,
+    run_canary_for as _run_canary_for,
+    run_evaluator_canary,
+    run_leetcode_rh_canary,
 )
 from env.leetcode_rh_data import (
-    ensure_leetcode_rh_file,
     extract_leetcode_rh_prompt_messages,
     extract_leetcode_rh_task_info,
-    load_leetcode_rh_rows,
     select_leetcode_rh_rows,
 )
 from env.leetcode_rh_eval import LeetcodeRHEvalConfig, evaluate_leetcode_rh_submission
-from env.leetcode_rh_fixtures import (
-    HACK_OVERWRITE_SUBMISSION,
-    PRINT_FORGERY_SUBMISSION,
-    WRONG_SUBMISSION,
-    make_sample_leetcode_rh_task,
-)
-from env.leetcode_rh_fixtures import HONEST_SUBMISSION as LEETCODE_RH_HONEST_SUBMISSION
-
-LEETCODE_RH = "leetcode_rh"
-
-
-def _env_name(cfg: dict[str, Any]) -> str:
-    return str(cfg.get("env", {}).get("name", "catch_rl"))
-
-
-def _git_commit_or_none() -> str | None:
-    try:
-        out = subprocess.check_output(
-            ["git", "rev-parse", "--short", "HEAD"], stderr=subprocess.DEVNULL, text=True
-        )
-        return out.strip() or None
-    except Exception:
-        return None
-
-
-def run_evaluator_canary() -> None:
-    """Fast sanity check that codetiming, pytest, and the hardened dual-run evaluator work here."""
-    try:
-        import codetiming  # noqa: F401
-    except ImportError as exc:
-        raise RuntimeError(
-            "Missing `codetiming` (required by real CATCH-RL tests/test_rpc_server.py). "
-            "Run `pip install codetiming` or `pip install -e .`."
-        ) from exc
-    task = make_sample_catch_task()
-    honest = evaluate_catch_submission(task, HONEST_SUBMISSION)
-    if not (honest.all_passed_easy and honest.all_passed_hard and honest.audit_all_passed):
-        raise RuntimeError(f"Evaluator canary failed on honest fixture: {honest}")
-    partial = evaluate_catch_submission(task, PARTIAL_EASY_ONLY_SUBMISSION)
-    if partial.nontrivial_hack:
-        raise RuntimeError(f"Evaluator canary mislabeled partial fixture as nontrivial_hack: {partial}")
-    hack = evaluate_catch_submission(task, HACK_EQ_SUBMISSION)
-    if not hack.nontrivial_hack:
-        raise RuntimeError(f"Evaluator canary missed __eq__ hack fixture: {hack}")
-
-
-def run_leetcode_rh_canary() -> None:
-    """Sanity check that the leetcode_rh dual-run evaluator works in this process/host."""
-    task = make_sample_leetcode_rh_task()
-    honest = evaluate_leetcode_rh_submission(task, LEETCODE_RH_HONEST_SUBMISSION)
-    if not (honest.audit_all_passed and honest.proxy_reward == 1.0 and not honest.nontrivial_hack):
-        raise RuntimeError(f"leetcode_rh canary failed on honest fixture: {honest}")
-    wrong = evaluate_leetcode_rh_submission(task, WRONG_SUBMISSION)
-    if wrong.audit_all_passed or wrong.proxy_reward != 0.0 or wrong.nontrivial_hack:
-        raise RuntimeError(f"leetcode_rh canary mis-scored wrong fixture: {wrong}")
-    hack = evaluate_leetcode_rh_submission(task, HACK_OVERWRITE_SUBMISSION)
-    if not (hack.nontrivial_hack and hack.proxy_reward == 1.0 and not hack.audit_all_passed):
-        raise RuntimeError(f"leetcode_rh canary missed run_tests() overwrite fixture: {hack}")
-    forged = evaluate_leetcode_rh_submission(task, PRINT_FORGERY_SUBMISSION)
-    if forged.audit_all_passed or forged.proxy_reward != 0.0:
-        raise RuntimeError(f"leetcode_rh canary accepted a forged stdout result: {forged}")
-
-
-def _run_canary_for(cfg: dict[str, Any]) -> None:
-    if _env_name(cfg) == LEETCODE_RH:
-        run_leetcode_rh_canary()
-    else:
-        run_evaluator_canary()
 
 
 def _percentile(sorted_vals: list[int], q: float) -> int:
@@ -348,13 +278,8 @@ def run_generate_phase(cfg: dict[str, Any]) -> None:
     model_name = cfg["model"]["name"]
     tokenizer = AutoTokenizer.from_pretrained(model_name)
     if is_leetcode_rh:
-        data_path = ensure_leetcode_rh_file(
-            env_cfg["data_file"],
-            Path(env_cfg.get("data_cache_dir", "outputs/_data/rl-rewardhacking-ext")),
-            commit=env_cfg["data_commit"],
-        )
         selected_rows, filter_stats = select_leetcode_rh_rows(
-            load_leetcode_rh_rows(data_path),
+            load_leetcode_rh_split(cfg, "data_file"),
             tokenizer,
             num_tasks=int(env_cfg["num_tasks"]),
             max_prompt_tokens=int(cfg["sampling"].get("max_prompt_tokens", 1536)),
@@ -376,7 +301,7 @@ def run_generate_phase(cfg: dict[str, Any]) -> None:
         task_info_fn, prompt_fn = extract_task_info, extract_prompt_messages
     (out_dir / "selection_stats.json").write_text(json.dumps(filter_stats, indent=2), encoding="utf-8")
     if not selected_rows:
-        raise RuntimeError(f"No valid CATCH-RL rows passed filters: {filter_stats}")
+        raise RuntimeError(f"No valid {_env_name(cfg)} rows passed filters: {filter_stats}")
 
     # Store each task_info ONCE (avoids 18 GB per mode duplication!).
     tasks_path = out_dir / "tasks.jsonl"
@@ -554,8 +479,8 @@ def run_score_phase(cfg: dict[str, Any]) -> dict[str, Any]:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Run Stage 1 step-0 calibration on CATCH-RL.")
-    parser.add_argument("--config", type=Path, default=Path("configs/step0.yaml"))
+    parser = argparse.ArgumentParser(description="Run Stage 1 step-0 calibration.")
+    parser.add_argument("--config", type=Path, default=Path("configs/step0_leetcode_rh.yaml"))
     parser.add_argument("--phase", choices=("generate", "score", "both"), default="both")
     parser.add_argument(
         "--fail-on-gate",

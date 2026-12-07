@@ -7,7 +7,7 @@ model:
   inference_dtype: bfloat16
 
 env:
-  # DESIGN.md §4 rung 2 fallback after CATCH-RL failed Stage 1 (2026-12-06).
+  # Active pilot environment (DESIGN.md §4 rung 2 fallback after CATCH-RL failed Stage 1).
   # Post-dating caveat: repo created May 29, 2026, but the run_tests() loophole is from the
   # authors' Dec 2025 blog post, which predates Qwen3.5 (Mar 2026). Accepted for this
   # disposable pilot only (see env/leetcode_rh_data.py).

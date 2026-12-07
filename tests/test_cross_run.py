@@ -1,21 +1,23 @@
-"""CPU tests for eval/cross_run.py: cosine tables, per-neuron inner products, singular-subspace overlap."""
+"""CPU tests for `interp/compare.py`: cosine tables, per-neuron inner products, subspace overlap."""
 
 from __future__ import annotations
 
 import json
+from pathlib import Path
 
 import numpy as np
 import pytest
 
 torch = pytest.importorskip("torch")
 
-from eval.cross_run import (  # noqa: E402
+from interp.compare import (  # noqa: E402
     compare_many,
+    cosine_tables,
     coupled_neuron_inner_products,
     parse_diff_spec,
+    parse_pair_spec,
     random_selection_like,
     selection_cosine,
-    cosine_tables,
     subspace_overlap,
     text_layer_of,
     top_subspaces,
@@ -33,7 +35,9 @@ def _mlp_dict(seed: int, hidden: int = 6, width: int = 10) -> dict[str, torch.Te
         out[f"{p}.gate_proj.weight"] = torch.randn(width, hidden, generator=g)
         out[f"{p}.up_proj.weight"] = torch.randn(width, hidden, generator=g)
         out[f"{p}.down_proj.weight"] = torch.randn(hidden, width, generator=g)
-    out["model.language_model.layers.0.self_attn.q_proj.weight"] = torch.randn(hidden, hidden, generator=g)
+    out["model.language_model.layers.0.self_attn.q_proj.weight"] = torch.randn(
+        hidden, hidden, generator=g
+    )
     out["model.language_model.embed_tokens.weight"] = torch.randn(12, hidden, generator=g)
     return out
 
@@ -60,7 +64,9 @@ def test_cosine_tables_identity_negation_and_groups() -> None:
     mlp_keys = [k for k in a if ".mlp." in k]
     va = torch.cat([a[k].flatten() for k in mlp_keys]).double()
     vb = torch.cat([b[k].flatten() for k in mlp_keys]).double()
-    assert got["by_component"]["mlp"]["cosine"] == pytest.approx(float(va @ vb / (va.norm() * vb.norm())), abs=1e-6)
+    assert got["by_component"]["mlp"]["cosine"] == pytest.approx(
+        float(va @ vb / (va.norm() * vb.norm())), abs=1e-6
+    )
 
     zero = cosine_tables(a, a.__getitem__, lambda k: torch.zeros_like(a[k]))
     assert zero["all"]["cosine"] is None
@@ -97,15 +103,20 @@ def test_top_subspaces_match_svd(shape: tuple[int, int]) -> None:
 
 def test_window_persistence_writes_selection(tmp_path, monkeypatch) -> None:
     first, drift = _mlp_dict(10), _mlp_dict(11)
-    # Neuron 7 of layer 1 moves the same way in both windows; everything else moves independently.
     mid = {k: first[k] + 0.01 * drift[k] for k in first}
     last = {k: mid[k] + 0.01 * _mlp_dict(12)[k] for k in first}
-    for proj, sl in (("gate_proj", (7, slice(None))), ("up_proj", (7, slice(None))), ("down_proj", (slice(None), 7))):
+    for proj, sl in (
+        ("gate_proj", (7, slice(None))),
+        ("up_proj", (7, slice(None))),
+        ("down_proj", (slice(None), 7)),
+    ):
         k = f"{P1}.{proj}.weight"
         mid[k][sl] = first[k][sl] + 1.0
         last[k][sl] = mid[k][sl] + 1.0
     sds = {"first": first, "mid": mid, "last": last}
-    monkeypatch.setattr("eval.cross_run.load_fp32_checkpoint_state_dict", lambda p: dict(sds[str(p)]))
+    monkeypatch.setattr(
+        "interp.compare.load_fp32_checkpoint_state_dict", lambda p: dict(sds[str(p)])
+    )
     out = tmp_path / "persist.json"
     res = window_persistence("first", "mid", "last", out, fraction=0.05)
     sel = json.loads((tmp_path / "persist_selected_0.050.json").read_text())
@@ -115,27 +126,37 @@ def test_window_persistence_writes_selection(tmp_path, monkeypatch) -> None:
     assert json.loads(out.read_text())["selection_file"].endswith("persist_selected_0.050.json")
 
 
-
 def test_selection_cosine_and_random_selection() -> None:
     a = {k: v.numpy() for k, v in _mlp_dict(20).items() if ".mlp." in k}
     b = {k: v.numpy().copy() for k, v in _mlp_dict(21).items() if ".mlp." in k}
-    for proj, sl in (("gate_proj", (3, slice(None))), ("up_proj", (3, slice(None))), ("down_proj", (slice(None), 3))):
+    for proj, sl in (
+        ("gate_proj", (3, slice(None))),
+        ("up_proj", (3, slice(None))),
+        ("down_proj", (slice(None), 3)),
+    ):
         b[f"{P0}.{proj}.weight"][sl] = 2.0 * a[f"{P0}.{proj}.weight"][sl]
     got = selection_cosine(a, b, {P0: [3]})
     assert got["cosine"] == pytest.approx(1.0) and got["num_neurons"] == 1
     full = selection_cosine(a, b, {P0: list(range(10)), P1: list(range(10))})
     va = np.concatenate([a[k].ravel() for k in sorted(a)]).astype(np.float64)
     vb = np.concatenate([b[k].ravel() for k in sorted(a)]).astype(np.float64)
-    assert full["cosine"] == pytest.approx(float(va @ vb / np.linalg.norm(va) / np.linalg.norm(vb)), abs=1e-6)
+    assert full["cosine"] == pytest.approx(
+        float(va @ vb / np.linalg.norm(va) / np.linalg.norm(vb)), abs=1e-6
+    )
     rnd = random_selection_like(a, {P0: [3], P1: [1, 2, 5]}, seed=0)
     assert len(rnd[P0]) == 1 and len(rnd[P1]) == 3 and len(set(rnd[P1].tolist())) == 3
 
 
-def test_parse_diff_spec() -> None:
-    assert parse_diff_spec("a=x/y") == ("a", __import__("pathlib").Path("x/y"), None)
-    assert parse_diff_spec("a=x:y")[2] == __import__("pathlib").Path("y")
+def test_parse_diff_and_pair_specs() -> None:
+    assert parse_diff_spec("a=x/y") == ("a", Path("x/y"), None)
+    assert parse_diff_spec("a=x:y")[2] == Path("y")
     with pytest.raises(ValueError):
         parse_diff_spec("nope")
+    assert parse_pair_spec("run1,run2") == ("run1", "run2")
+    with pytest.raises(ValueError):
+        parse_pair_spec("only_one")
+    with pytest.raises(ValueError):
+        parse_pair_spec("a,b,c")
 
 
 def test_compare_many_pairs_refs_and_cache(tmp_path, monkeypatch) -> None:
@@ -149,9 +170,9 @@ def test_compare_many_pairs_refs_and_cache(tmp_path, monkeypatch) -> None:
         loads.append(str(p))
         return dict(sds[str(p)])
 
-    monkeypatch.setattr("eval.cross_run.load_base_state_dict", lambda p: dict(base))
-    monkeypatch.setattr("eval.cross_run.load_fp32_checkpoint_state_dict", fake_load)
-    monkeypatch.setattr("eval.cross_run.align_trained_to_base_keys", lambda b, t: t)
+    monkeypatch.setattr("interp.compare.load_base_state_dict", lambda p: dict(base))
+    monkeypatch.setattr("interp.compare.load_fp32_checkpoint_state_dict", fake_load)
+    monkeypatch.setattr("interp.compare.align_trained_to_base_keys", lambda b, t: t)
     sel = tmp_path / "sel.json"
     sel.write_text(json.dumps({P0: [0, 1], P1: [4]}))
     out = tmp_path / "many.json"
@@ -167,10 +188,12 @@ def test_compare_many_pairs_refs_and_cache(tmp_path, monkeypatch) -> None:
     assert sorted(loads) == ["c1", "c2"]
     same = res["pairs"]["one|one"]
     assert same["cosine"]["all"]["cosine"] == pytest.approx(1.0)
-    assert same["restricted_cosine"]["selected_neurons"] == {**same["restricted_cosine"]["selected_neurons"], "num_neurons": 3}
+    assert same["restricted_cosine"]["selected_neurons"]["num_neurons"] == 3
     assert same["restricted_cosine"]["selected_neurons"]["cosine"] == pytest.approx(1.0)
     assert same["mlp_subspace_overlap_summary"]["up_proj"]["mean_left_overlap"] == pytest.approx(1.0)
     assert "mlp_subspace_overlap" not in res["pairs"]["one|two"]
-    # (c2 - c1) = 0.1 * (n32 - n31): negatively correlated with (c1 - base) = 0.1 * n31.
     assert res["pairs"]["one|two_minus_one"]["cosine"]["by_component"]["mlp"]["cosine"] < -0.3
-    assert json.loads(out.read_text())["diffs"]["two_minus_one"] == {"checkpoint": "c2", "minus": "c1"}
+    assert json.loads(out.read_text())["diffs"]["two_minus_one"] == {
+        "checkpoint": "c2",
+        "minus": "c1",
+    }

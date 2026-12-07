@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# GPU pod setup for the verl GRPO runs (record of what the Stage C pod needed, 2026-12-06).
+# GPU pod setup for the verl GRPO runs.
 #
 # Target: RunPod Secure H200 (sm_90), image runpod/pytorch:1.0.3-cu1281-torch291-ubuntu2404,
 # repo rsynced to /workspace/pilot, everything else under /workspace so it survives a pod stop.

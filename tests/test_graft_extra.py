@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import copy
 import json
-import zlib
 from pathlib import Path
 
 import numpy as np
@@ -26,11 +25,10 @@ from env.leetcode_rh_fixtures import make_sample_leetcode_rh_task  # noqa: E402
 from eval import eval_ckpts, graft_extra  # noqa: E402
 from eval.eval_ckpts import run_graft_sweep  # noqa: E402
 from eval.graft_extra import (  # noqa: E402
-    build_reverted_neurons_state_dict,
     build_non_mlp_state_dict,
+    build_reverted_neurons_state_dict,
     extra_condition_labels,
     format_results_table,
-    load_verified_fp32_model,
     run_extra_graft_conditions,
     run_gpu_prep,
     select_attribution_prompts,
@@ -57,48 +55,21 @@ from interp.graft import (  # noqa: E402
     select_topk_neurons_by_score,
 )
 from interp.metrics import svd_effective_rank  # noqa: E402
-from tests.test_eval_ckpts import _toy_base_bf16, _trained_fp32  # noqa: E402
-
-# With flash-linear-attention installed (the pod), transformers swaps the GatedDeltaNet reference
-# kernel for Triton kernels that need CUDA, so the CPU forward passes below cannot run there. On the
-# pod the same checks run on the real model inside the GPU prep: `midpoint_attribution` compares the
-# summed scores with a finite difference and measures the right-padding effect before any eval.
-reference_kernels = pytest.mark.skipif(
-    __import__("importlib.util").util.find_spec("fla") is not None,
-    reason="flash-linear-attention is installed: its Triton kernels need CUDA",
+from interp.weights import load_verified_fp32_model  # noqa: E402
+from tests._helpers import (  # noqa: E402
+    MLP,
+    PREFIX,
+    WordTokenizer,
+    _mlp_weights,
+    _prompts,
+    _tiny_qwen,
+    _toy_base_bf16,
+    _trained_fp32,
+    reference_kernels,
 )
 
-MLP = "model.language_model.layers.{}.mlp.{}.weight"
-PREFIX = "model.language_model.layers.{}.mlp"
 CONFIG = Path("configs/run1_nothink.yaml")
 CONT = {"shared": [5, 6], "hack": [7, 8, 9], "honest": [10, 11]}
-
-
-def _tiny_qwen(seed: int = 0):
-    """4 layers (2 GatedDeltaNet, 2 attention), hidden 16, MLP width 32, tied output embedding."""
-    text = dict(
-        vocab_size=64, hidden_size=16, intermediate_size=32, num_hidden_layers=4, num_attention_heads=2,
-        num_key_value_heads=1, head_dim=8, linear_key_head_dim=8, linear_value_head_dim=8,
-        linear_num_key_heads=2, linear_num_value_heads=2, max_position_embeddings=512,
-        layer_types=["linear_attention", "full_attention", "linear_attention", "full_attention"],
-        pad_token_id=0, bos_token_id=1, eos_token_id=2,
-    )  # fmt: skip
-    vision = dict(
-        depth=1, hidden_size=16, intermediate_size=32, num_heads=2, out_hidden_size=16,
-        num_position_embeddings=16, patch_size=2, temporal_patch_size=1, spatial_merge_size=1,
-    )  # fmt: skip
-    torch.manual_seed(seed)
-    cfg = transformers.Qwen3_5Config(text_config=text, vision_config=vision, tie_word_embeddings=True)
-    return transformers.Qwen3_5ForConditionalGeneration(cfg).eval()
-
-
-def _mlp_weights(model) -> dict[str, torch.Tensor]:
-    return {k: v.detach().clone() for k, v in model.named_parameters() if is_text_mlp_key(k)}
-
-
-def _prompts(n: int = 4, seed: int = 1) -> list[list[int]]:
-    g = torch.Generator().manual_seed(seed)
-    return [torch.randint(12, 64, (int(length),), generator=g).tolist() for length in torch.randint(8, 24, (n,), generator=g)]
 
 
 def _mean_logodds(model, prompts: list[list[int]]) -> torch.Tensor:
@@ -107,23 +78,6 @@ def _mean_logodds(model, prompts: list[list[int]]) -> torch.Tensor:
         ids, start = build_pair_batch(p, CONT, pad_id=0, total_len=len(p) + 5)
         total = total + pair_logodds(model, ids, start, CONT)
     return total / len(prompts)
-
-
-class WordTokenizer:
-    """Whitespace tokenizer with ids in 3..62, enough to drive prompt building without a real vocab."""
-
-    pad_token_id = 0
-    eos_token_id = 2
-
-    def apply_chat_template(self, messages, tokenize=False, add_generation_prompt=True, enable_thinking=False):
-        assert tokenize is False and add_generation_prompt is True
-        return " ".join(m["content"] for m in messages) + (" <think>" if enable_thinking else " <answer>")
-
-    def encode(self, text, add_special_tokens=True):
-        return [3 + zlib.crc32(w.encode()) % 60 for w in text.split()]
-
-    def decode(self, ids):
-        return "|".join(str(i) for i in ids)
 
 
 def _train_rows(n: int = 40) -> list[dict]:
@@ -414,8 +368,7 @@ def test_attribution_finds_planted_neurons_that_the_norm_ranking_cannot_see() ->
 
 
 def _patch_training_data(monkeypatch: pytest.MonkeyPatch, rows: list[dict]) -> None:
-    monkeypatch.setattr(graft_extra, "ensure_leetcode_rh_file", lambda name, cache, commit=None: Path(name))
-    monkeypatch.setattr(graft_extra, "load_leetcode_rh_rows", lambda path: copy.deepcopy(rows))
+    monkeypatch.setattr(graft_extra, "load_leetcode_rh_split", lambda cfg, key: copy.deepcopy(rows))
     monkeypatch.setattr(graft_extra, "_load_tokenizer", lambda model_dir: WordTokenizer())
 
 
@@ -617,10 +570,12 @@ def test_extra_conditions_are_appended_to_the_first_sweeps_results(
     share = res["extra_conditions"]["topr_svd_mlp_r8"]["share_of_squared_mlp_change"]
     assert 0.5 < share < 1.0  # 8 of 16 singular directions of a flat spectrum
 
-    # 2. Attribution: round(0.05 * 128) = 6 whole neurons, the ones in the saved selection file.
+    # 2. Attribution: round(0.05 * 128) = 6 whole neurons, saved in standard {"selected": ...} schema.
     attr = seen["attr_topk_mlp_0.050"]
-    selection = json.loads((out_path.parent / "selected_neurons_attr_topk_mlp_0.050.json").read_text(encoding="utf-8"))
-    chosen = {mlp_layer_index(p): set(idx) for p, idx in selection.items() if idx}
+    sel_file = out_path.parent / "selected_neurons_attr_topk_mlp_0.050.json"
+    selection = json.loads(sel_file.read_text(encoding="utf-8"))
+    assert "selected" in selection and selection["fraction"] == 0.05 and selection["ranking"]
+    chosen = {mlp_layer_index(p): set(idx) for p, idx in selection["selected"].items() if idx}
     assert sum(len(v) for v in chosen.values()) == 6 and _moved_neurons(attr, base_bf16) == chosen
     for k in attr:
         if k not in mlp_keys:
@@ -816,6 +771,20 @@ def test_skip_attribution_and_selected_neurons_condition(tmp_path: Path, monkeyp
         base_dir, ckpt, CONFIG, selected_neurons_path=sel_path, selected_label="persist_topk_mlp_0.050", **kwargs
     )
     assert seen == {} and len(again["runs"]) == 8
+
+    # Resuming WITHOUT --skip-attribution after a --skip-attribution run re-runs prep!
+    assert graft_extra._prep_needs_rerun(
+        out_path.parent / graft_extra.PREP_FILE,
+        out_path.parent / graft_extra.STATS_FILE,
+        want_attr=True,
+        svd_rank=8,
+    ) is True
+    assert graft_extra._prep_needs_rerun(
+        out_path.parent / graft_extra.PREP_FILE,
+        out_path.parent / graft_extra.STATS_FILE,
+        want_attr=False,
+        svd_rank=8,
+    ) is False
 
 
 def test_revert_neurons_condition_is_w_t_with_the_listed_neurons_at_w0(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

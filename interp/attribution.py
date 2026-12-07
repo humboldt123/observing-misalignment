@@ -1,11 +1,8 @@
 """Gradient-weighted ΔW ranking of coupled MLP neurons, plus ΔW spectra and per-component stats.
 
-Why this exists (Run 1, global_step_60, 2026-12-06): ranking neurons by `||ΔW_i||_2` found no
-hack-carrying set at 1% or 5%, and ΔW norm is nearly the same for every neuron (the top 5% of
-neurons hold 6.8% of the squared change). AdamW divides each weight's gradient by that weight's
-own running RMS, so a weight with a small noisy gradient moves about as far as one with a large
-consistent gradient, and the norm of a neuron's 7,680 weight changes says little about what
-those changes do.
+Why this exists: ranking neurons by `||ΔW_i||_2` does not isolate hack-carrying circuits because
+AdamW normalizes each weight's update by its running RMS, leaving `||ΔW_i||_2` nearly uniform across
+neurons (top 5% by norm holds only ~6.8% of squared change).
 
 `midpoint_attribution` ranks by what the change does to one number instead:
 

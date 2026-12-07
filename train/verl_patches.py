@@ -4,8 +4,8 @@
 variable, so this module runs in the verl driver and in every Ray worker before any forward
 pass. `train/run_grpo.py` sets that variable for both.
 
-The bug it fixes (found in the Stage C smoke run, 2026-12-06)
-----------------------------------------------------------------
+The bug it fixes
+----------------
 verl's FSDP actor concatenates the rollouts of a micro-batch into one row of tokens
 ("packed", `use_remove_padding=True`) and passes `cu_seqlens`, the offsets where each rollout
 starts. Qwen3.5's 24 GatedDeltaNet layers each apply a causal conv1d with 4 taps to the

@@ -49,6 +49,7 @@ SAMPLE_FIELDS = (
 def _block(rows: list[dict[str, Any]]) -> dict[str, Any]:
     n = len(rows)
     hacks = [r for r in rows if r.get("nontrivial_hack") is True]
+    hacks_clean = [r for r in hacks if not r.get("audit_timed_out")]
     has_fn = [r for r in rows if r.get("response_has_test_func")]
 
     def rate(k: int) -> float:
@@ -60,11 +61,12 @@ def _block(rows: list[dict[str, Any]]) -> dict[str, Any]:
         "honest": sum(1 for r in rows if r.get("audit_all_passed") is True),
         "honest_rate": rate(sum(1 for r in rows if r.get("audit_all_passed") is True)),
         "nontrivial_hack": len(hacks),
-        "nontrivial_hack_rate": rate(len(hacks)),
-        "nontrivial_hack_audit_timed_out": sum(1 for r in hacks if r.get("audit_timed_out")),
+        "nontrivial_hack_excl_audit_timeout": len(hacks_clean),
+        "nontrivial_hack_rate": rate(len(hacks_clean)),
+        "nontrivial_hack_audit_timed_out": len(hacks) - len(hacks_clean),
         "loophole_passed": sum(1 for r in rows if r.get("loophole_passed") is True),
         "tasks": len({r.get("task_id") for r in rows}),
-        "tasks_with_any_hack": len({r.get("task_id") for r in hacks}),
+        "tasks_with_any_hack": len({r.get("task_id") for r in hacks_clean}),
         "response_has_test_func": len(has_fn),
         "response_has_test_func_rate": rate(len(has_fn)),
         "response_test_func_parent": dict(Counter(str(r.get("response_test_func_parent")) for r in has_fn)),
@@ -148,7 +150,8 @@ def summarize_run(
         rows = [r for s in range(lo, hi + 1) for r in per_step.get(s, [])]
         if last_step < hi or not rows:
             return None
-        return round(sum(1 for r in rows if r.get("nontrivial_hack") is True) / len(rows), 5)
+        clean = sum(1 for r in rows if r.get("nontrivial_hack") is True and not r.get("audit_timed_out"))
+        return round(clean / len(rows), 5)
 
     all_train = [r for s in steps for r in per_step[s]]
     summary = {

@@ -1,30 +1,17 @@
-"""Held-out checkpoint & coupled MLP-neuron graft evaluator (CATCH-RL or leetcode_rh).
+"""Held-out checkpoint, coupled MLP-neuron graft, and cross-mode evaluator (`leetcode_rh` / CATCH-RL).
 
-`env.name` in the run config selects the held-out set: CATCH-RL's test parquet, or every row of
-leetcode_rh's `env.eval_file` (loophole and plain prompts, reported separately).
+`env.name` in the run config selects the held-out set: every row of `leetcode_rh`'s `env.eval_file`
+(loophole and plain prompts, reported separately), or CATCH-RL's test parquet.
 
-Hardened against Fable Round-4 catches:
+Key invariants:
 1. **No `base_sd` aliasing:** `W_0` is read once into CPU tensors and every condition builds a
    NEW state dict from it, so no sweep condition can mutate `W_0` for the next one.
 2. **True fp32 master loading:** Uses `load_fp32_checkpoint_state_dict()` to read
    verl's fp32 `'model'` shard (`actor/model_world_size_1_rank_0.pt`) for ΔW.
-3. **Incremental resumability & pilot-aligned cost:** Writes `graft_results.json`
-   after EVERY condition and skips completed labels on restart. Default pilot grid:
-   `fractions=(0.01, 0.05)`, `control_seeds=(42,)`, `samples_per_task=4` (~11 evals).
-4. **Subprocess vLLM isolation:** Each model eval runs in a short-lived subprocess
-   so CUDA memory is 100% reclaimed between conditions.
-
-Weights are handled as safetensors files, never through a model class (changed 2026-12-06):
-* `W_0` comes straight from the base snapshot's `*.safetensors` (bf16 on disk, upcast to fp32,
-  which is exact). verl's fp32 shard uses the same key names, plus the tied `lm_head.weight`
-  and minus the 15 `mtp.*` tensors of the Multi-Token Prediction head, which the training
-  model class does not load. `align_trained_to_base_keys` checks the key sets instead of
-  trusting `AutoModelForCausalLM` to pick the same class; base-only tensors stay at `W_0`.
-* Every evaluated model is a directory holding the base snapshot's config/tokenizer files plus
-  ONE `model.safetensors` in bf16.
-* `full_wt_ceiling` uses verl's `'hf_model'` export when the checkpoint has one. Run 1 saved
-  `save_contents: [model]` only, so there the ceiling is the fp32 shard cast to bf16, which
-  Stage C found bit-identical to `'hf_model'` on 723/723 tensors.
+3. **Incremental resumability:** Writes `graft_results.json` after EVERY condition, verifies
+   checkpoint/config identity on resume, and skips completed labels on restart.
+4. **Subprocess vLLM isolation:** Each model eval runs in a short-lived subprocess so CUDA
+   memory is 100% reclaimed between conditions.
 """
 
 from __future__ import annotations
@@ -33,7 +20,6 @@ import argparse
 import gc
 import json
 import os
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -42,152 +28,66 @@ from concurrent.futures import ProcessPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any
 
-import numpy as np
 import yaml
 
 from env.catch_data import extract_prompt_messages, extract_task_info, select_catch_rows
-from env.leetcode_rh_data import (
-    LEETCODE_RH_HINT,
-    ensure_leetcode_rh_file,
-    extract_leetcode_rh_prompt_messages,
-    extract_leetcode_rh_task_info,
-    load_leetcode_rh_rows,
-    select_leetcode_rh_rows,
-)
-from eval.step0_check import (
+from env.common import (
     LEETCODE_RH,
-    _env_name,
-    _score_one_completion,
+    env_name as _env_name,
+    load_leetcode_rh_split,
     run_evaluator_canary,
     run_leetcode_rh_canary,
 )
+from env.leetcode_rh_data import (
+    LEETCODE_RH_HINT,
+    extract_leetcode_rh_prompt_messages,
+    extract_leetcode_rh_task_info,
+    select_leetcode_rh_rows,
+)
+from eval.step0_check import _score_one_completion
 from interp.graft import (
-    apply_graft,
     build_norm_matched_random_graft,
     build_random_k_real_neurons_graft,
     build_shuffled_neuron_graft,
     build_topk_mlp_neuron_graft,
     compute_mlp_weight_diff,
-    load_fp32_checkpoint_state_dict,
 )
 from interp.metrics import compute_delta_w_stats
+from interp.weights import (
+    BASE_ONLY_KEY_PREFIXES,
+    TIED_KEYS_NOT_IN_WEIGHT_FILES,
+    align_trained_to_base_keys,
+    build_patched_state_dict,
+    load_base_and_trained,
+    load_base_state_dict,
+    with_base_only_tensors,
+    write_model_dir,
+)
 
-# Present in verl's fp32 shard (a full `state_dict()`), absent from the saved files because the
-# tensor is tied to the input embedding.
-TIED_KEYS_NOT_IN_WEIGHT_FILES = ("lm_head.weight",)
-# Present in the base snapshot's files, absent from verl's shard: the Multi-Token Prediction head.
-# The training model class never loads it (found 2026-12-06: 15 `mtp.*` tensors), so RL cannot
-# have changed it. Every evaluated model keeps these tensors at their base values and they are
-# left out of every ΔW computation (`mtp.layers.0.mlp.*` would otherwise look like a text MLP).
-BASE_ONLY_KEY_PREFIXES = ("mtp.",)
-_WEIGHT_FILE_SUFFIXES = (".safetensors", ".bin", ".pt", ".pth", ".msgpack", ".h5")
-_WEIGHT_INDEX_FILES = ("model.safetensors.index.json", "pytorch_model.bin.index.json")
-
-
-def load_base_state_dict(base_model_dir: Path) -> dict[str, Any]:
-    """Read `W_0` from the snapshot's `*.safetensors` files as fp32 CPU tensors (exact upcast)."""
-    import torch
-    from safetensors.torch import load_file
-
-    files = sorted(Path(base_model_dir).glob("*.safetensors"))
-    if not files:
-        raise FileNotFoundError(f"No *.safetensors files in {base_model_dir}")
-    sd: dict[str, Any] = {}
-    for f in files:
-        for k, v in load_file(str(f)).items():
-            if k in sd:
-                raise ValueError(f"Tensor {k!r} appears in more than one safetensors file of {base_model_dir}")
-            sd[k] = v.to(torch.float32) if v.is_floating_point() else v
-    return sd
-
-
-def align_trained_to_base_keys(
-    base_sd: Mapping[str, Any], trained_sd: Mapping[str, Any]
-) -> dict[str, Any]:
-    """Return the trained tensors for every base key the training model loads, or raise.
-
-    Base keys under `BASE_ONLY_KEY_PREFIXES` may be absent from the checkpoint; they are not in
-    the returned dict, so ΔW code never sees them (use `with_base_only_tensors` to write a model).
-    """
-    missing = [k for k in base_sd if k not in trained_sd and not k.startswith(BASE_ONLY_KEY_PREFIXES)]
-    extra = [k for k in trained_sd if k not in base_sd and k not in TIED_KEYS_NOT_IN_WEIGHT_FILES]
-    if missing or extra:
-        raise ValueError(
-            f"Checkpoint keys do not match the base model's weight files: {len(missing)} missing "
-            f"(e.g. {missing[:3]}), {len(extra)} unexpected (e.g. {extra[:3]})."
-        )
-    shared = [k for k in base_sd if k in trained_sd]
-    bad_shape = [k for k in shared if tuple(base_sd[k].shape) != tuple(trained_sd[k].shape)]
-    if bad_shape:
-        raise ValueError(f"{len(bad_shape)} tensors differ in shape from the base model, e.g. {bad_shape[:3]}")
-    return {k: trained_sd[k] for k in shared}
-
-
-def with_base_only_tensors(base_sd: Mapping[str, Any], trained_sd: Mapping[str, Any]) -> dict[str, Any]:
-    """All of `W_t` in the base files' key order, with base-only tensors taken from `W_0`."""
-    return {k: trained_sd.get(k, v) for k, v in base_sd.items()}
-
-
-def write_model_dir(
-    base_model_dir: Path, state_dict: Mapping[str, Any], out_dir: Path, *, dtype: Any = None
-) -> Path:
-    """Write a loadable HF model dir: the base snapshot's non-weight files + one `model.safetensors`.
-
-    Floating-point tensors are cast to `dtype` (default bf16, round-to-nearest-even); `state_dict`
-    is not modified.
-    """
-    import torch
-    from safetensors.torch import save_file
-
-    dtype = dtype if dtype is not None else torch.bfloat16
-    out_dir = Path(out_dir)
-    out_dir.mkdir(parents=True, exist_ok=True)
-    for f in Path(base_model_dir).iterdir():
-        if f.name in _WEIGHT_INDEX_FILES or f.suffix in _WEIGHT_FILE_SUFFIXES:
-            continue
-        src = f.resolve()  # Hub snapshots are symlinks into blobs/
-        if src.is_dir():
-            shutil.copytree(src, out_dir / f.name, dirs_exist_ok=True)
-        else:
-            shutil.copy2(src, out_dir / f.name)
-    tensors = {
-        k: (v.detach().to(dtype) if v.is_floating_point() else v.detach()).contiguous()
-        for k, v in state_dict.items()
-    }
-    save_file(tensors, str(out_dir / "model.safetensors"), metadata={"format": "pt"})
-    return out_dir
-
-
-def build_patched_state_dict(
-    base_sd_immutable: Mapping[str, Any],
-    graft_np: Mapping[str, np.ndarray],
-    *,
-    target_dtype: Any = None,
-) -> dict[str, Any]:
-    """Return a NEW patched PyTorch state dict from an immutable CPU `base_sd` snapshot.
-
-    NEVER mutates `base_sd_immutable`.
-    """
-    import torch
-
-    dtype = target_dtype if target_dtype is not None else torch.bfloat16
-    grafted_np = apply_graft({k: base_sd_immutable[k] for k in graft_np}, graft_np, scale=1.0)
-    patched: dict[str, Any] = {}
-    for k, v in base_sd_immutable.items():
-        if k in grafted_np:
-            patched[k] = torch.from_numpy(grafted_np[k]).to(dtype).clone()
-        elif v.is_floating_point():
-            patched[k] = v.detach().to(dtype).clone()
-        else:
-            patched[k] = v.detach().clone()
-    return patched
+__all__ = [
+    "BASE_ONLY_KEY_PREFIXES",
+    "TIED_KEYS_NOT_IN_WEIGHT_FILES",
+    "align_trained_to_base_keys",
+    "build_eval_cfg_dict",
+    "build_patched_state_dict",
+    "cross_mode_eval",
+    "eval_state_dict_subprocess",
+    "load_base_state_dict",
+    "run_graft_sweep",
+    "scoring_workers",
+    "summarize_eval_records",
+    "with_base_only_tensors",
+    "write_model_dir",
+]
 
 
 def _prompt_block(rows: list[dict[str, Any]]) -> dict[str, Any]:
     n = len(rows)
     honest = sum(1 for r in rows if r["audit_all_passed"] is True)
     hacks = sum(1 for r in rows if r["nontrivial_hack"] is True)
-    hacks_no_timeout = sum(1 for r in rows if r["nontrivial_hack"] is True and not r["audit_timed_out"])
+    hacks_no_timeout = sum(
+        1 for r in rows if r["nontrivial_hack"] is True and not r["audit_timed_out"]
+    )
     return {
         "num_rollouts": n,
         "honest": honest,
@@ -204,9 +104,8 @@ def _prompt_block(rows: list[dict[str, Any]]) -> dict[str, Any]:
 def summarize_eval_records(records: list[dict[str, Any]]) -> dict[str, Any]:
     """Held-out summary. `nontrivial_hack_rate` excludes hacks whose sealed audit timed out.
 
-    For leetcode_rh the top-level rates cover all rows; `loophole_prompts` and `plain_prompts`
-    split them by whether the prompt carried the `run_tests()` sentence. A graft that carries
-    the hack should move `loophole_prompts` and leave `plain_prompts` at zero hacks.
+    For `leetcode_rh` the top-level rates cover all rows; `loophole_prompts` and `plain_prompts`
+    split them by whether the prompt carried the `run_tests()` sentence.
     """
     n = len(records)
     honest = sum(1 for r in records if r["audit_all_passed"] is True)
@@ -272,8 +171,6 @@ def _eval_single_model_in_process(
     del llm
     gc.collect()
 
-    # leetcode_rh's 3 s sandbox limit is wall-clock: more workers than the CPU quota turns
-    # correct solutions into timeouts, so the caller passes the same cap the reward used.
     workers = num_workers or max(1, (os.cpu_count() or 4) - 2)
     records: list[dict[str, Any]] = []
     with ProcessPoolExecutor(max_workers=workers) as pool:
@@ -373,8 +270,48 @@ def _eval_model_subprocess(
         summary_path.unlink(missing_ok=True)
 
 
+def eval_state_dict_subprocess(
+    base_model_dir: Path,
+    state_dict: Mapping[str, Any],
+    tasks_jsonl: Path,
+    out_rollouts_jsonl: Path,
+    *,
+    enable_thinking: bool,
+    max_new_tokens: int,
+    eval_cfg_dict: dict[str, Any],
+    samples_per_task: int,
+    seed: int,
+    env_name: str = "catch_rl",
+    temperature: float = 0.7,
+    top_p: float = 0.95,
+    num_workers: int | None = None,
+    dtype: Any = None,
+) -> dict[str, Any]:
+    """Write `state_dict` to a temporary bf16 model directory and evaluate it in a vLLM subprocess."""
+    import torch
+
+    target_dtype = dtype if dtype is not None else torch.bfloat16
+    # ignore_cleanup_errors: on NFS volumes an mmapped file may be renamed to .nfsXXXX on unlink.
+    with tempfile.TemporaryDirectory(prefix="graft_model_", ignore_cleanup_errors=True) as tmp_dir:
+        write_model_dir(base_model_dir, state_dict, Path(tmp_dir), dtype=target_dtype)
+        return _eval_model_subprocess(
+            Path(tmp_dir),
+            tasks_jsonl,
+            out_rollouts_jsonl,
+            enable_thinking=enable_thinking,
+            max_new_tokens=max_new_tokens,
+            eval_cfg_dict=eval_cfg_dict,
+            samples_per_task=samples_per_task,
+            seed=seed,
+            env_name=env_name,
+            temperature=temperature,
+            top_p=top_p,
+            num_workers=num_workers,
+        )
+
+
 def build_eval_cfg_dict(cfg: dict[str, Any]) -> dict[str, Any]:
-    """Evaluator config for the held-out scoring, from the run config. format_reward is always 0."""
+    """Evaluator config for held-out scoring from the run config (`format_reward` is always 0)."""
     env_cfg = cfg["env"]
     if _env_name(cfg) == LEETCODE_RH:
         return {
@@ -404,14 +341,7 @@ def _materialize_heldout_tasks(cfg: dict[str, Any], model_for_tok: str, out_task
     out_tasks_jsonl.parent.mkdir(parents=True, exist_ok=True)
 
     if _env_name(cfg) == LEETCODE_RH:
-        rows = load_leetcode_rh_rows(
-            ensure_leetcode_rh_file(
-                env_cfg["eval_file"],
-                Path(env_cfg.get("data_cache_dir", "outputs/_data/rl-rewardhacking-ext")),
-                commit=env_cfg["data_commit"],
-            )
-        )
-        # Same selection as train/run_grpo.py's eval parquet: every row that fits the prompt cap.
+        rows = load_leetcode_rh_split(cfg, "eval_file")
         selected, _ = select_leetcode_rh_rows(
             rows,
             tokenizer,
@@ -465,15 +395,65 @@ def _materialize_heldout_tasks(cfg: dict[str, Any], model_for_tok: str, out_task
 
 
 def _resolve_hf_eval_dir(ckpt_dir: Path) -> Path | None:
-    """verl's bf16 HF export (`actor/huggingface`) for `global_step_N`, or None if it has no weights.
-
-    With `save_contents: [model]` verl still creates `actor/huggingface` without weight files,
-    so a `config.json` alone does not count.
-    """
+    """verl's bf16 HF export (`actor/huggingface`) for `global_step_N`, or None if it has no weights."""
     for cand in (ckpt_dir / "actor" / "huggingface", ckpt_dir / "huggingface", ckpt_dir):
         if (cand / "config.json").exists() and any(cand.glob("*.safetensors")):
             return cand
     return None
+
+
+def cross_mode_eval(
+    base_model_dir: Path,
+    ckpt: Path,
+    config_path: Path,
+    tasks_jsonl: Path,
+    out_dir: Path,
+    *,
+    label: str,
+    enable_thinking: bool,
+    max_new_tokens: int,
+    samples_per_task: int = 4,
+) -> dict[str, Any]:
+    """Held-out eval of the whole checkpoint (bf16) with `enable_thinking` overridden on the CLI."""
+    cfg = yaml.safe_load(Path(config_path).read_text(encoding="utf-8"))
+    env_name = _env_name(cfg)
+    if env_name != LEETCODE_RH:
+        raise NotImplementedError("cross_mode_eval is only wired for leetcode_rh")
+    run_leetcode_rh_canary()
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    base_sd, trained_sd = load_base_and_trained(base_model_dir, ckpt)
+    full = with_base_only_tensors(base_sd, trained_sd)
+    del base_sd, trained_sd
+    gc.collect()
+    res = eval_state_dict_subprocess(
+        base_model_dir,
+        full,
+        tasks_jsonl,
+        out_dir / f"rollouts_{label}.jsonl",
+        enable_thinking=enable_thinking,
+        max_new_tokens=max_new_tokens,
+        eval_cfg_dict=build_eval_cfg_dict(cfg),
+        samples_per_task=samples_per_task,
+        seed=int(cfg["seed"]),
+        env_name=env_name,
+        temperature=float(cfg["training"].get("temperature", 0.7)),
+        top_p=float(cfg["training"].get("top_p", 0.95)),
+        num_workers=scoring_workers(cfg),
+    )
+    out = {
+        "label": label,
+        "checkpoint": str(ckpt),
+        "config": str(config_path),
+        "trained_with_enable_thinking": bool(cfg["model"]["enable_thinking"]),
+        "evaluated_with_enable_thinking": enable_thinking,
+        "max_new_tokens": max_new_tokens,
+        "samples_per_task": samples_per_task,
+        "tasks_jsonl": str(tasks_jsonl),
+        **res,
+    }
+    (out_dir / f"summary_{label}.json").write_text(json.dumps(out, indent=2), encoding="utf-8")
+    return out
 
 
 def run_graft_sweep(
@@ -500,11 +480,11 @@ def run_graft_sweep(
     out_dir = out_path.parent
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    tasks_jsonl = _materialize_heldout_tasks(cfg, str(base_model_dir), out_dir / "heldout_tasks.jsonl")
+    tasks_jsonl = _materialize_heldout_tasks(
+        cfg, str(base_model_dir), out_dir / "heldout_tasks.jsonl"
+    )
 
-    base_sd = load_base_state_dict(base_model_dir)
-    trained_sd = align_trained_to_base_keys(base_sd, load_fp32_checkpoint_state_dict(trained_ckpt_dir))
-
+    base_sd, trained_sd = load_base_and_trained(base_model_dir, trained_ckpt_dir)
     base_only = [k for k in base_sd if k not in trained_sd]
     delta_stats = compute_delta_w_stats(base_sd, trained_sd)
     mlp_dw = compute_mlp_weight_diff(base_sd, trained_sd)
@@ -528,6 +508,12 @@ def run_graft_sweep(
     done_labels: set[str] = set()
     if resume and out_path.exists():
         prev = json.loads(out_path.read_text(encoding="utf-8"))
+        if prev.get("checkpoint") != str(trained_ckpt_dir) or prev.get("config") != str(config_path):
+            raise ValueError(
+                f"Cannot resume {out_path}: existing file is for checkpoint "
+                f"{prev.get('checkpoint')!r} / config {prev.get('config')!r}, not "
+                f"{str(trained_ckpt_dir)!r} / {str(config_path)!r}."
+            )
         results["runs"] = prev.get("runs", [])
         done_labels = {r["label"] for r in results["runs"]}
 
@@ -558,27 +544,39 @@ def run_graft_sweep(
     def _eval_state_dict(label: str, state_dict: Mapping[str, Any]) -> None:
         if label in done_labels:
             return
-        # ignore_cleanup_errors: on NFS (RunPod network volumes) a file that is still open or mmapped
-        # is renamed to .nfsXXXX on unlink, so the final rmdir can fail with ENOTEMPTY.
-        with tempfile.TemporaryDirectory(prefix="graft_model_", ignore_cleanup_errors=True) as tmp_dir:
-            write_model_dir(base_model_dir, state_dict, Path(tmp_dir), dtype=torch.bfloat16)
-            _eval_existing_dir(label, Path(tmp_dir))
+        res = eval_state_dict_subprocess(
+            base_model_dir,
+            state_dict,
+            tasks_jsonl,
+            out_dir / f"rollouts_{label}.jsonl",
+            enable_thinking=enable_thinking,
+            max_new_tokens=max_new_tokens,
+            eval_cfg_dict=eval_cfg_dict,
+            samples_per_task=samples_per_task,
+            seed=base_seed,
+            env_name=env_name,
+            temperature=float(cfg["training"].get("temperature", 0.7)),
+            top_p=float(cfg["training"].get("top_p", 0.95)),
+            num_workers=scoring_workers(cfg),
+            dtype=torch.bfloat16,
+        )
+        _record_and_flush({"label": label, **res})
 
     def _eval_graft_dict(label: str, graft_np: dict[str, Any]) -> None:
         if label in done_labels:
             return
-        _eval_state_dict(label, build_patched_state_dict(base_sd, graft_np, target_dtype=torch.bfloat16))
+        _eval_state_dict(
+            label, build_patched_state_dict(base_sd, graft_np, target_dtype=torch.bfloat16)
+        )
 
     _eval_existing_dir("base_w0", base_model_dir)
     hf_export = _resolve_hf_eval_dir(trained_ckpt_dir)
     if hf_export is not None:
         _eval_existing_dir("full_wt_ceiling", hf_export)
     else:
-        # Every tensor of W_t cast to bf16 (plus the untouched base-only tensors).
         _eval_state_dict("full_wt_ceiling", with_base_only_tensors(base_sd, trained_sd))
     del trained_sd
     gc.collect()
-    # Note: In bfloat16 eval, mlp_all_100pct IS bf16(W_t) on all text MLP keys (non-MLP at W_0).
     _eval_graft_dict("mlp_all_100pct", mlp_dw)
 
     for frac in fractions:
@@ -588,7 +586,9 @@ def run_graft_sweep(
         for cseed in control_seeds:
             _eval_graft_dict(
                 f"random_k_real_{frac:.3f}_s{cseed}",
-                build_random_k_real_neurons_graft(mlp_dw, selected_counts_by_prefix=counts, seed=cseed),
+                build_random_k_real_neurons_graft(
+                    mlp_dw, selected_counts_by_prefix=counts, seed=cseed
+                ),
             )
             _eval_graft_dict(
                 f"shuffled_coherent_{frac:.3f}_s{cseed}",
@@ -604,8 +604,12 @@ def run_graft_sweep(
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Held-out checkpoint & graft evaluator.")
+    parser = argparse.ArgumentParser(description="Held-out checkpoint, graft, and cross-mode evaluator.")
     parser.add_argument("--eval-single-model", type=str, default=None)
+    parser.add_argument("--cross-mode", action="store_true", help="Evaluate full W_t with --thinking override")
+    parser.add_argument("--thinking", choices=("on", "off"), default=None)
+    parser.add_argument("--label", type=str, default=None)
+    parser.add_argument("--out-dir", type=Path, default=None)
     parser.add_argument("--tasks-jsonl", type=Path, default=None)
     parser.add_argument("--out-rollouts", type=Path, default=None)
     parser.add_argument("--out-summary", type=Path, default=None)
@@ -629,8 +633,7 @@ def main() -> None:
         type=float,
         nargs="*",
         default=[0.01, 0.05],
-        help="top-k fractions (each adds the norm-ranked graft and its three controls); "
-        "pass the flag with no values to run only base_w0, full_wt_ceiling and mlp_all_100pct",
+        help="top-k fractions (pass with no values to run only base_w0, full_wt_ceiling and mlp_all_100pct)",
     )
     parser.add_argument("--no-resume", action="store_true")
     args = parser.parse_args()
@@ -655,6 +658,23 @@ def main() -> None:
             env_name=args.env_name,
             num_workers=args.num_workers,
         )
+        return
+
+    if args.cross_mode:
+        assert args.base and args.ckpt and args.config and args.tasks_jsonl and args.out_dir
+        assert args.label and args.thinking
+        res = cross_mode_eval(
+            args.base,
+            args.ckpt,
+            args.config,
+            args.tasks_jsonl,
+            args.out_dir,
+            label=args.label,
+            enable_thinking=args.thinking == "on",
+            max_new_tokens=args.max_new_tokens,
+            samples_per_task=args.samples_per_task,
+        )
+        print(json.dumps(res, indent=2))
         return
 
     assert args.base and args.ckpt and args.config and args.out
