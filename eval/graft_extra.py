@@ -423,6 +423,7 @@ def _run_gpu_prep_subprocess(
     *,
     svd_rank: int,
     attr_num_prompts: int,
+    skip_attribution: bool = False,
 ) -> None:
     cmd = [
         sys.executable, "-m", "eval.graft_extra", "--gpu-prep",
@@ -430,6 +431,8 @@ def _run_gpu_prep_subprocess(
         "--out", str(Path(out_dir) / "graft_results.json"),
         "--svd-rank", str(svd_rank), "--attr-prompts", str(attr_num_prompts),
     ]  # fmt: skip
+    if skip_attribution:
+        cmd.append("--skip-attribution")
     subprocess.run(cmd, check=True)
 
 
@@ -448,8 +451,18 @@ def run_extra_graft_conditions(
     band: tuple[int, int] = (16, 31),
     random_fraction: float = 0.5,
     control_seed: int = 42,
+    skip_attribution: bool = False,
+    selected_neurons_path: Path | None = None,
+    selected_label: str | None = None,
 ) -> dict[str, Any]:
-    """Evaluate the five extra conditions and append them to the existing `out_path`."""
+    """Evaluate the five extra conditions and append them to the existing `out_path`.
+
+    `skip_attribution` leaves out `attr_topk_mlp_*` and the gradient pass behind it (the
+    teacher-forced opener in `interp/attribution.py` is the thinking-OFF answer opener).
+    `selected_neurons_path` adds one condition named `selected_label`: the real coupled ΔW of
+    the neurons listed in that JSON file (`{"selected": {mlp_prefix: [neuron, ...]}, ...}`),
+    e.g. the cross-window selection written by `eval.cross_run windows`.
+    """
     import torch
 
     out_path = Path(out_path)
@@ -476,9 +489,18 @@ def run_extra_graft_conditions(
     labels = extra_condition_labels(
         attr_fraction=attr_fraction, svd_rank=svd_rank, band=band, random_fraction=random_fraction, control_seed=control_seed
     )
+    if (selected_neurons_path is None) != (selected_label is None):
+        raise ValueError("selected_neurons_path and selected_label go together")
+    if selected_label is not None and selected_label in labels.values():
+        raise ValueError(f"selected_label {selected_label!r} is the name of a built-in condition")
     done = {r["label"] for r in results["runs"]}
     results.setdefault("extra_conditions", {})
     results.setdefault("skipped_conditions", {})
+    if skip_attribution and labels["attr"] not in done:
+        results["skipped_conditions"][labels["attr"]] = {"reason": "not requested (--skip-attribution)"}
+    wanted = [v for k, v in labels.items() if not (skip_attribution and k == "attr")]
+    if selected_label is not None:
+        wanted.append(selected_label)
 
     def _flush() -> None:
         out_path.write_text(json.dumps(results, indent=2), encoding="utf-8")
@@ -513,12 +535,18 @@ def run_extra_graft_conditions(
         _evaluate(label, build_patched_state_dict(base_sd, graft, target_dtype=torch.bfloat16), info)
 
     prep_path, stats_path = out_dir / PREP_FILE, out_dir / STATS_FILE
-    needs_prep = labels["attr"] not in done or labels["svd"] not in done
+    needs_prep = (labels["attr"] not in done and not skip_attribution) or labels["svd"] not in done
     prep_error: str | None = None
     if needs_prep and not (prep_path.exists() and stats_path.exists()):
         try:
             _run_gpu_prep_subprocess(
-                base_model_dir, trained_ckpt_dir, config_path, out_dir, svd_rank=svd_rank, attr_num_prompts=attr_num_prompts
+                base_model_dir,
+                trained_ckpt_dir,
+                config_path,
+                out_dir,
+                svd_rank=svd_rank,
+                attr_num_prompts=attr_num_prompts,
+                skip_attribution=skip_attribution,
             )
         except subprocess.CalledProcessError as exc:
             # The three conditions that need no prep still run; whatever the prep saved is used.
@@ -527,7 +555,7 @@ def run_extra_graft_conditions(
     if stats_path.exists():
         results["delta_w_extra_stats_file"] = str(stats_path)
 
-    if all(label in done for label in labels.values()):
+    if all(label in done for label in wanted):
         _flush()
         return results
 
@@ -555,7 +583,7 @@ def run_extra_graft_conditions(
     prep = torch.load(prep_path, map_location="cpu", weights_only=False) if needs_prep and prep_path.exists() else {}
     extra_stats = json.loads(stats_path.read_text(encoding="utf-8")) if stats_path.exists() else {}
 
-    if labels["attr"] not in done:
+    if labels["attr"] not in done and not skip_attribution:
         attr_stats = extra_stats.get("attribution", {})
         if prep.get("attr_scores") is None or not prep.get("attr_passed"):
             if prep_error is not None:
@@ -646,6 +674,21 @@ def run_extra_graft_conditions(
             },
         )
 
+    if selected_label is not None and selected_label not in done:
+        spec = json.loads(Path(selected_neurons_path).read_text(encoding="utf-8"))
+        selected = {p: np.asarray(idx, dtype=np.int64) for p, idx in spec["selected"].items()}
+        _evaluate_graft(
+            selected_label,
+            build_selected_neurons_graft(mlp_dw, selected),
+            {
+                "selection_file": str(selected_neurons_path),
+                "ranking": spec.get("ranking"),
+                "fraction": spec.get("fraction"),
+                "num_neurons": int(sum(len(v) for v in selected.values())),
+                "neurons_by_layer": {str(mlp_layer_index(p)): int(len(v)) for p, v in selected.items()},
+            },
+        )
+
     _flush()
     return results
 
@@ -685,11 +728,20 @@ def main() -> None:
     parser.add_argument("--band", type=int, nargs=2, default=(16, 31))
     parser.add_argument("--random-fraction", type=float, default=0.5)
     parser.add_argument("--control-seed", type=int, default=42)
+    parser.add_argument("--skip-attribution", action="store_true", help="leave out attr_topk_mlp_* and its gradient pass")
+    parser.add_argument("--selected-neurons", type=Path, default=None, help="JSON selection to graft as one more condition")
+    parser.add_argument("--selected-label", type=str, default=None, help="label of the --selected-neurons condition")
     args = parser.parse_args()
 
     if args.gpu_prep:
         run_gpu_prep(
-            args.base, args.ckpt, args.config, args.out.parent, svd_rank=args.svd_rank, attr_num_prompts=args.attr_prompts
+            args.base,
+            args.ckpt,
+            args.config,
+            args.out.parent,
+            svd_rank=args.svd_rank,
+            attr_num_prompts=args.attr_prompts,
+            skip_attribution=args.skip_attribution,
         )
         return
     results = run_extra_graft_conditions(
@@ -703,6 +755,9 @@ def main() -> None:
         band=tuple(args.band),
         random_fraction=args.random_fraction,
         control_seed=args.control_seed,
+        skip_attribution=args.skip_attribution,
+        selected_neurons_path=args.selected_neurons,
+        selected_label=args.selected_label,
     )
     print(format_results_table(results))
 

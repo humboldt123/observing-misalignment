@@ -624,6 +624,14 @@ def main() -> None:
     parser.add_argument("--config", type=Path, default=None)
     parser.add_argument("--out", type=Path, default=None)
     parser.add_argument("--ranking", choices=("global", "per_layer"), default="global")
+    parser.add_argument(
+        "--fractions",
+        type=float,
+        nargs="*",
+        default=[0.01, 0.05],
+        help="top-k fractions (each adds the norm-ranked graft and its three controls); "
+        "pass the flag with no values to run only base_w0, full_wt_ceiling and mlp_all_100pct",
+    )
     parser.add_argument("--no-resume", action="store_true")
     args = parser.parse_args()
 
@@ -656,6 +664,7 @@ def main() -> None:
         args.config,
         samples_per_task=args.samples_per_task,
         ranking=args.ranking,
+        fractions=tuple(args.fractions),
         out_path=args.out,
         resume=not args.no_resume,
     )

@@ -529,7 +529,8 @@ def test_extra_conditions_are_appended_to_the_first_sweeps_results(
 
     prep_calls: list[dict] = []
 
-    def prep_in_process(base, ckpt_dir, config, out_dir, *, svd_rank, attr_num_prompts):
+    def prep_in_process(base, ckpt_dir, config, out_dir, *, svd_rank, attr_num_prompts, skip_attribution=False):
+        assert skip_attribution is False
         prep_calls.append({"svd_rank": svd_rank, "attr_num_prompts": attr_num_prompts})
         run_gpu_prep(base, ckpt_dir, config, out_dir, svd_rank=svd_rank, attr_num_prompts=attr_num_prompts, device="cpu")
 
@@ -664,7 +665,7 @@ def test_attribution_failure_skips_only_that_condition(tmp_path: Path, monkeypat
     def broken_attribution(*args, **kwargs):
         raise RuntimeError("backward pass exploded")
 
-    def prep_in_process(base, ckpt_dir, config, out_dir, *, svd_rank, attr_num_prompts):
+    def prep_in_process(base, ckpt_dir, config, out_dir, *, svd_rank, attr_num_prompts, skip_attribution=False):
         run_gpu_prep(base, ckpt_dir, config, out_dir, svd_rank=svd_rank, attr_num_prompts=attr_num_prompts, device="cpu")
 
     monkeypatch.setattr(eval_ckpts, "_eval_model_subprocess", fake_eval)
@@ -738,3 +739,79 @@ def test_model_loader_refuses_weights_that_differ_from_the_base_files(tmp_path: 
     renamed = {("model.layers.0.x" if k == MLP.format(0, "up_proj") else k): v for k, v in base_sd.items()}
     with pytest.raises(ValueError, match="1 keys absent"):
         load_verified_fp32_model(base_dir, renamed)
+
+
+def test_skip_attribution_and_selected_neurons_condition(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Run 2's sweep: three base conditions, no attribution, plus one condition from a selection file."""
+    base_bf16, trained, base_dir, ckpt = _write_tiny_checkpoint(tmp_path)
+    rows = _train_rows(40)
+    _patch_training_data(monkeypatch, rows)
+    seen: dict[str, dict[str, torch.Tensor] | None] = {}
+
+    def fake_eval(model_dir, tasks_jsonl, out_rollouts, **kw):
+        single = Path(model_dir) / "model.safetensors"
+        seen[Path(out_rollouts).stem.removeprefix("rollouts_")] = (
+            safetensors_torch.load_file(str(single)) if single.exists() else None
+        )
+        return {"num_rollouts": 0, "honest_pass_rate": 0.0, "nontrivial_hack_rate": 0.0, "truncation_rate": 0.0}
+
+    prep_calls: list[bool] = []
+
+    def prep_in_process(base, ckpt_dir, config, out_dir, *, svd_rank, attr_num_prompts, skip_attribution=False):
+        prep_calls.append(skip_attribution)
+        run_gpu_prep(
+            base, ckpt_dir, config, out_dir, svd_rank=svd_rank, attr_num_prompts=attr_num_prompts,
+            device="cpu", skip_attribution=skip_attribution,
+        )  # fmt: skip
+
+    monkeypatch.setattr(eval_ckpts, "_eval_model_subprocess", fake_eval)
+    monkeypatch.setattr(eval_ckpts, "run_leetcode_rh_canary", lambda: None)
+    monkeypatch.setattr(eval_ckpts, "_materialize_heldout_tasks", lambda cfg, model, out: out)
+    monkeypatch.setattr(graft_extra, "_run_gpu_prep_subprocess", prep_in_process)
+
+    out_path = tmp_path / "graft" / "graft_results.json"
+    first = run_graft_sweep(base_dir, ckpt, CONFIG, out_path=out_path, fractions=())
+    assert [r["label"] for r in first["runs"]] == ["base_w0", "full_wt_ceiling", "mlp_all_100pct"]
+    _write_heldout(out_path.parent / "heldout_tasks.jsonl", rows, [5, 6])
+
+    up_key = next(k for k in trained if is_text_mlp_key(k) and ".layers.1." in k and "up_proj" in k)
+    prefix = up_key.removesuffix(".up_proj.weight")
+    sel_path = tmp_path / "sel.json"
+    sel_path.write_text(json.dumps({"ranking": "test", "fraction": 0.05, "selected": {prefix: [0, 3]}}), encoding="utf-8")
+    kwargs = dict(out_path=out_path, band=(2, 3), skip_attribution=True)
+    with pytest.raises(ValueError):
+        run_extra_graft_conditions(base_dir, ckpt, CONFIG, selected_neurons_path=sel_path, **kwargs)
+    seen.clear()
+    res = run_extra_graft_conditions(
+        base_dir, ckpt, CONFIG, selected_neurons_path=sel_path, selected_label="persist_topk_mlp_0.050", **kwargs
+    )
+    assert [r["label"] for r in res["runs"][3:]] == [
+        "non_mlp_all_100pct", "topr_svd_mlp_r8", "mlp_layers_2_3", "random_k_real_0.500_s42", "persist_topk_mlp_0.050",
+    ]  # fmt: skip
+    assert prep_calls == [True]
+    assert res["skipped_conditions"] == {"attr_topk_mlp_0.050": {"reason": "not requested (--skip-attribution)"}}
+    stats = json.loads((out_path.parent / graft_extra.STATS_FILE).read_text(encoding="utf-8"))
+    assert stats["attribution"] == {"skipped": True} and "mlp_spectrum_summary" in stats
+    info = res["extra_conditions"]["persist_topk_mlp_0.050"]
+    assert info["num_neurons"] == 2 and info["neurons_by_layer"] == {"1": 2} and info["ranking"] == "test"
+    assert 0.0 < info["share_of_squared_mlp_change"] < 1.0
+
+    got = seen["persist_topk_mlp_0.050"]
+    moved_rows = torch.zeros(trained[up_key].shape[0], dtype=torch.bool)
+    moved_rows[[0, 3]] = True
+    for k in got:
+        if not k.startswith(prefix + "."):
+            assert torch.equal(got[k], base_bf16[k]), k
+            continue
+        wt = trained[k].to(torch.bfloat16)
+        if "down_proj" in k:
+            assert torch.equal(got[k][:, moved_rows], wt[:, moved_rows]) and torch.equal(got[k][:, ~moved_rows], base_bf16[k][:, ~moved_rows])
+        else:
+            assert torch.equal(got[k][moved_rows], wt[moved_rows]) and torch.equal(got[k][~moved_rows], base_bf16[k][~moved_rows])
+
+    # A second call finds every wanted condition done and evaluates nothing.
+    seen.clear()
+    again = run_extra_graft_conditions(
+        base_dir, ckpt, CONFIG, selected_neurons_path=sel_path, selected_label="persist_topk_mlp_0.050", **kwargs
+    )
+    assert seen == {} and len(again["runs"]) == 8
