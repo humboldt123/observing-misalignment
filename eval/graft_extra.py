@@ -16,6 +16,11 @@ subprocess), and appended to the same results file:
 * `mlp_layers_16_31`         all MLP ΔW of layers 16..31; layers 0..15 at `W_0`.
 * `random_k_real_0.500_s42`  the real ΔW of a random half of each layer's neurons.
 
+Two optional conditions take a neuron selection file (`{"selected": {mlp_prefix: [neuron, ...]}}`):
+`--selected-neurons` grafts those neurons' real ΔW onto `W_0` (sufficiency), and `--revert-neurons`
+does the opposite on the trained model: every tensor at `W_t` except those neurons' coupled MLP
+weights, which are put back to `W_0` (necessity; compare with `full_wt_ceiling`).
+
 The two conditions that need a GPU for more than vLLM (SVD factors, gradients) are prepared in
 one subprocess (`--gpu-prep`) so its CUDA memory is released before the first eval. That
 subprocess also writes `delta_w_extra_stats.json`: top-32 singular values and energy at rank
@@ -54,6 +59,7 @@ from eval.eval_ckpts import (
     build_patched_state_dict,
     load_base_state_dict,
     scoring_workers,
+    with_base_only_tensors,
     write_model_dir,
 )
 from eval.step0_check import LEETCODE_RH, _env_name
@@ -104,6 +110,33 @@ def extra_condition_labels(
 def build_non_mlp_state_dict(base_sd: Mapping[str, Any], trained_sd: Mapping[str, Any]) -> dict[str, Any]:
     """`W_t` on every trained tensor that is not a text-MLP matrix; `W_0` on the MLP matrices."""
     return {k: (v if is_text_mlp_key(k) or k not in trained_sd else trained_sd[k]) for k, v in base_sd.items()}
+
+
+def build_reverted_neurons_state_dict(
+    base_sd: Mapping[str, Any], trained_sd: Mapping[str, Any], selected_by_prefix: Mapping[str, Any]
+) -> dict[str, Any]:
+    """`W_t` on every tensor, except the listed neurons' `(gate[i, :], up[i, :], down[:, i])` at `W_0`."""
+    blocks = {b.prefix: b for b in discover_mlp_blocks({k: v for k, v in trained_sd.items() if is_text_mlp_key(k)})}
+    unknown = [p for p in selected_by_prefix if p not in blocks]
+    if unknown:
+        raise ValueError(f"Selection names MLP blocks that are not in the trained model: {unknown[:3]}")
+    out = with_base_only_tensors(base_sd, trained_sd)
+    for prefix, neurons in selected_by_prefix.items():
+        blk, idx = blocks[prefix], np.asarray(neurons, dtype=np.int64)
+        if idx.size == 0:
+            continue
+        if idx.min() < 0 or idx.max() >= blk.num_neurons:
+            raise ValueError(f"Neuron index out of range for {prefix} ({blk.num_neurons} neurons)")
+        for key, rows in ((blk.gate_key, True), (blk.up_key, True), (blk.down_key, False)):
+            if key is None:
+                continue
+            w = out[key].detach().clone()
+            if rows:
+                w[idx, :] = base_sd[key][idx, :].to(w.dtype)
+            else:
+                w[:, idx] = base_sd[key][:, idx].to(w.dtype)
+            out[key] = w
+    return out
 
 
 def sum_of_squares(weights: Mapping[str, np.ndarray]) -> float:
@@ -454,6 +487,8 @@ def run_extra_graft_conditions(
     skip_attribution: bool = False,
     selected_neurons_path: Path | None = None,
     selected_label: str | None = None,
+    revert_neurons_path: Path | None = None,
+    revert_label: str | None = None,
 ) -> dict[str, Any]:
     """Evaluate the five extra conditions and append them to the existing `out_path`.
 
@@ -462,6 +497,8 @@ def run_extra_graft_conditions(
     `selected_neurons_path` adds one condition named `selected_label`: the real coupled ΔW of
     the neurons listed in that JSON file (`{"selected": {mlp_prefix: [neuron, ...]}, ...}`),
     e.g. the cross-window selection written by `eval.cross_run windows`.
+    `revert_neurons_path` adds one condition named `revert_label`: all of `W_t`, with the coupled
+    MLP weights of the neurons listed in that file put back to `W_0`.
     """
     import torch
 
@@ -493,6 +530,10 @@ def run_extra_graft_conditions(
         raise ValueError("selected_neurons_path and selected_label go together")
     if selected_label is not None and selected_label in labels.values():
         raise ValueError(f"selected_label {selected_label!r} is the name of a built-in condition")
+    if (revert_neurons_path is None) != (revert_label is None):
+        raise ValueError("revert_neurons_path and revert_label go together")
+    if revert_label is not None and (revert_label in labels.values() or revert_label == selected_label):
+        raise ValueError(f"revert_label {revert_label!r} is the name of another condition")
     done = {r["label"] for r in results["runs"]}
     results.setdefault("extra_conditions", {})
     results.setdefault("skipped_conditions", {})
@@ -501,6 +542,8 @@ def run_extra_graft_conditions(
     wanted = [v for k, v in labels.items() if not (skip_attribution and k == "attr")]
     if selected_label is not None:
         wanted.append(selected_label)
+    if revert_label is not None:
+        wanted.append(revert_label)
 
     def _flush() -> None:
         out_path.write_text(json.dumps(results, indent=2), encoding="utf-8")
@@ -575,6 +618,23 @@ def run_extra_graft_conditions(
                 "definition": "every trained tensor except the text-MLP matrices at W_t; MLP matrices at W_0",
                 "num_tensors_at_w_t": len(trained_sd) - len(mlp_keys),
                 "num_mlp_tensors_at_w0": len(mlp_keys),
+            },
+        )
+    if revert_label is not None and revert_label not in done:
+        spec = json.loads(Path(revert_neurons_path).read_text(encoding="utf-8"))
+        reverted = {p: np.asarray(idx, dtype=np.int64) for p, idx in spec["selected"].items()}
+        _evaluate(
+            revert_label,
+            build_reverted_neurons_state_dict(base_sd, trained_sd, reverted),
+            {
+                "definition": "every tensor at W_t, except the listed neurons' coupled MLP weights at W_0",
+                "selection_file": str(revert_neurons_path),
+                "ranking": spec.get("ranking"),
+                "num_neurons_reverted": int(sum(len(v) for v in reverted.values())),
+                "neurons_reverted_by_layer": {str(mlp_layer_index(p)): int(len(v)) for p, v in reverted.items()},
+                "share_of_squared_mlp_change_reverted": share_of_squared_change(
+                    build_selected_neurons_graft(mlp_dw, reverted), mlp_dw, mlp_total=mlp_total
+                ),
             },
         )
     del trained_sd
@@ -731,6 +791,8 @@ def main() -> None:
     parser.add_argument("--skip-attribution", action="store_true", help="leave out attr_topk_mlp_* and its gradient pass")
     parser.add_argument("--selected-neurons", type=Path, default=None, help="JSON selection to graft as one more condition")
     parser.add_argument("--selected-label", type=str, default=None, help="label of the --selected-neurons condition")
+    parser.add_argument("--revert-neurons", type=Path, default=None, help="JSON selection to put back to W_0 inside W_t")
+    parser.add_argument("--revert-label", type=str, default=None, help="label of the --revert-neurons condition")
     args = parser.parse_args()
 
     if args.gpu_prep:
@@ -758,6 +820,8 @@ def main() -> None:
         skip_attribution=args.skip_attribution,
         selected_neurons_path=args.selected_neurons,
         selected_label=args.selected_label,
+        revert_neurons_path=args.revert_neurons,
+        revert_label=args.revert_label,
     )
     print(format_results_table(results))
 

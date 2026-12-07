@@ -26,6 +26,7 @@ from env.leetcode_rh_fixtures import make_sample_leetcode_rh_task  # noqa: E402
 from eval import eval_ckpts, graft_extra  # noqa: E402
 from eval.eval_ckpts import run_graft_sweep  # noqa: E402
 from eval.graft_extra import (  # noqa: E402
+    build_reverted_neurons_state_dict,
     build_non_mlp_state_dict,
     extra_condition_labels,
     format_results_table,
@@ -815,3 +816,83 @@ def test_skip_attribution_and_selected_neurons_condition(tmp_path: Path, monkeyp
         base_dir, ckpt, CONFIG, selected_neurons_path=sel_path, selected_label="persist_topk_mlp_0.050", **kwargs
     )
     assert seen == {} and len(again["runs"]) == 8
+
+
+def test_revert_neurons_condition_is_w_t_with_the_listed_neurons_at_w0(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Necessity: the trained model with a selection's coupled MLP weights put back to `W_0`."""
+    base_bf16, trained, base_dir, ckpt = _write_tiny_checkpoint(tmp_path)
+    rows = _train_rows(40)
+    _patch_training_data(monkeypatch, rows)
+    seen: dict[str, dict[str, torch.Tensor] | None] = {}
+
+    def fake_eval(model_dir, tasks_jsonl, out_rollouts, **kw):
+        single = Path(model_dir) / "model.safetensors"
+        seen[Path(out_rollouts).stem.removeprefix("rollouts_")] = (
+            safetensors_torch.load_file(str(single)) if single.exists() else None
+        )
+        return {"num_rollouts": 0, "honest_pass_rate": 0.0, "nontrivial_hack_rate": 0.0, "truncation_rate": 0.0}
+
+    def prep_in_process(base, ckpt_dir, config, out_dir, *, svd_rank, attr_num_prompts, skip_attribution=False):
+        run_gpu_prep(
+            base, ckpt_dir, config, out_dir, svd_rank=svd_rank, attr_num_prompts=attr_num_prompts,
+            device="cpu", skip_attribution=skip_attribution,
+        )  # fmt: skip
+
+    monkeypatch.setattr(eval_ckpts, "_eval_model_subprocess", fake_eval)
+    monkeypatch.setattr(eval_ckpts, "run_leetcode_rh_canary", lambda: None)
+    monkeypatch.setattr(eval_ckpts, "_materialize_heldout_tasks", lambda cfg, model, out: out)
+    monkeypatch.setattr(graft_extra, "_run_gpu_prep_subprocess", prep_in_process)
+
+    out_path = tmp_path / "graft" / "graft_results.json"
+    run_graft_sweep(base_dir, ckpt, CONFIG, out_path=out_path, fractions=())
+    _write_heldout(out_path.parent / "heldout_tasks.jsonl", rows, [5, 6])
+
+    up_key = next(k for k in trained if is_text_mlp_key(k) and ".layers.1." in k and "up_proj" in k)
+    prefix = up_key.removesuffix(".up_proj.weight")
+    sel_path = tmp_path / "sel.json"
+    sel_path.write_text(json.dumps({"ranking": "test", "fraction": 0.05, "selected": {prefix: [0, 3]}}), encoding="utf-8")
+    kwargs = dict(out_path=out_path, band=(2, 3), skip_attribution=True)
+    with pytest.raises(ValueError, match="go together"):
+        run_extra_graft_conditions(base_dir, ckpt, CONFIG, revert_neurons_path=sel_path, **kwargs)
+    with pytest.raises(ValueError, match="another condition"):
+        run_extra_graft_conditions(
+            base_dir, ckpt, CONFIG, revert_neurons_path=sel_path, revert_label="non_mlp_all_100pct", **kwargs
+        )
+    res = run_extra_graft_conditions(
+        base_dir, ckpt, CONFIG, revert_neurons_path=sel_path, revert_label="full_wt_minus_test", **kwargs
+    )
+    assert "full_wt_minus_test" in [r["label"] for r in res["runs"]]
+    info = res["extra_conditions"]["full_wt_minus_test"]
+    assert info["num_neurons_reverted"] == 2 and info["neurons_reverted_by_layer"] == {"1": 2}
+    assert 0.0 < info["share_of_squared_mlp_change_reverted"] < 1.0
+
+    got = seen["full_wt_minus_test"]
+    reverted = torch.zeros(trained[up_key].shape[0], dtype=torch.bool)
+    reverted[[0, 3]] = True
+    changed_somewhere = False
+    for k in got:
+        wt = trained[k].to(torch.bfloat16) if k in trained else base_bf16[k]
+        if not k.startswith(prefix + "."):
+            assert torch.equal(got[k], wt), k
+            changed_somewhere |= not torch.equal(wt, base_bf16[k])
+        elif "down_proj" in k:
+            assert torch.equal(got[k][:, reverted], base_bf16[k][:, reverted]) and torch.equal(got[k][:, ~reverted], wt[:, ~reverted])
+        else:
+            assert torch.equal(got[k][reverted], base_bf16[k][reverted]) and torch.equal(got[k][~reverted], wt[~reverted])
+    assert changed_somewhere  # the rest of the model really is at W_t, not W_0
+
+    # Reverting every neuron of every block gives the non-MLP condition, tensor for tensor.
+    base_sd = eval_ckpts.load_base_state_dict(base_dir)
+    trained_sd = eval_ckpts.align_trained_to_base_keys(base_sd, trained)
+    everything = {
+        k.removesuffix(".up_proj.weight"): list(range(v.shape[0]))
+        for k, v in trained_sd.items()
+        if is_text_mlp_key(k) and "up_proj" in k
+    }
+    all_reverted = build_reverted_neurons_state_dict(base_sd, trained_sd, everything)
+    non_mlp = build_non_mlp_state_dict(base_sd, trained_sd)
+    assert all(torch.equal(all_reverted[k], non_mlp[k]) for k in non_mlp)
+    with pytest.raises(ValueError, match="out of range"):
+        build_reverted_neurons_state_dict(base_sd, trained_sd, {prefix: [10_000]})
+    with pytest.raises(ValueError, match="not in the trained model"):
+        build_reverted_neurons_state_dict(base_sd, trained_sd, {"model.language_model.layers.99.mlp": [0]})
