@@ -55,12 +55,8 @@ def continuation_token_ids(
     """
     a = list(tokenizer.encode(opener + hack, add_special_tokens=False))
     b = list(tokenizer.encode(opener + honest, add_special_tokens=False))
-    n = 0
-    while n < min(len(a), len(b)) and a[n] == b[n]:
-        n += 1
-    if n == len(a) or n == len(b):
-        raise ValueError("One continuation's tokens are a prefix of the other's; the log odds are undefined.")
-    return {"shared": a[:n], "hack": a[n:], "honest": b[n:]}
+    shared, hack_ids, honest_ids = split_at_first_difference(a, b)
+    return {"shared": shared, "hack": hack_ids, "honest": honest_ids}
 
 
 def build_pair_batch(
@@ -88,6 +84,41 @@ def build_pair_batch(
     return ids, len(head)
 
 
+def row_mean_logprob(logits_row: Any, first_pos: int, tokens: Sequence[int]) -> Any:
+    """Mean log P of `tokens` placed at `first_pos, first_pos + 1, ...` of one row (`logits_row[seq, vocab]`)."""
+    import torch
+
+    target = torch.tensor(list(tokens), dtype=torch.long, device=logits_row.device)
+    # The logits at position t-1 are the distribution over the token at position t.
+    lp = torch.log_softmax(logits_row[first_pos - 1 : first_pos - 1 + target.numel()].double(), dim=-1)
+    return lp.gather(-1, target[:, None]).mean()
+
+
+def split_at_first_difference(a: Sequence[int], b: Sequence[int]) -> tuple[list[int], list[int], list[int]]:
+    """`(common prefix, rest of a, rest of b)` of two token lists; neither rest may be empty."""
+    n = 0
+    while n < min(len(a), len(b)) and a[n] == b[n]:
+        n += 1
+    if n == len(a) or n == len(b):
+        raise ValueError("One continuation's tokens are a prefix of the other's; the log odds are undefined.")
+    return list(a[:n]), list(a[n:]), list(b[n:])
+
+
+def context_continuations(
+    tokenizer: Any, context: str, *, hack: str, honest: str
+) -> tuple[list[int], dict[str, list[int]]]:
+    """For a fork in the middle of a response: `(prompt_ids, cont)` for one context string.
+
+    `context + hack` and `context + honest` are each tokenized whole, so a merge across the cut
+    (a newline joined to the context's last character, say) is the tokenizer's own. `prompt_ids`
+    is everything the two token lists share and `cont["shared"]` is empty.
+    """
+    a = list(tokenizer.encode(context + hack, add_special_tokens=False))
+    b = list(tokenizer.encode(context + honest, add_special_tokens=False))
+    prompt_ids, hack_ids, honest_ids = split_at_first_difference(a, b)
+    return prompt_ids, {"shared": [], "hack": hack_ids, "honest": honest_ids}
+
+
 def pair_terms(logits: Any, start: int, cont: Mapping[str, Sequence[int]]) -> dict[str, Any]:
     """From the logits of one `build_pair_batch`: the log odds and three readings of the same forward pass.
 
@@ -99,10 +130,7 @@ def pair_terms(logits: Any, start: int, cont: Mapping[str, Sequence[int]]) -> di
     import torch
 
     def _mean_logprob(row: int, first_pos: int, tokens: Sequence[int]) -> Any:
-        target = torch.tensor(list(tokens), dtype=torch.long, device=logits.device)
-        # The logits at position t-1 are the distribution over the token at position t.
-        lp = torch.log_softmax(logits[row, first_pos - 1 : first_pos - 1 + target.numel()].double(), dim=-1)
-        return lp.gather(-1, target[:, None]).mean()
+        return row_mean_logprob(logits[row], first_pos, tokens)
 
     first = torch.log_softmax(logits[0, start - 1].double(), dim=-1)
     n_shared = len(cont["shared"])
@@ -167,7 +195,7 @@ def midpoint_attribution(
     mlp_w0: Mapping[str, Any],
     mlp_dw: Mapping[str, Any],
     prompt_ids_list: Sequence[Sequence[int]],
-    cont: Mapping[str, Sequence[int]],
+    cont: Mapping[str, Sequence[int]] | Sequence[Mapping[str, Sequence[int]]],
     *,
     pad_id: int,
     fd_eps: float = 0.05,
@@ -181,6 +209,12 @@ def midpoint_attribution(
     `mlp_w0` and `mlp_dw` map each text-MLP weight key to a tensor on the model's device. The
     model's MLP weights are overwritten (`W_0 + a * ΔW` for a in 0, 1, 0.5 ± fd_eps, 0.5) and
     left at `W_0`; nothing else in the model is changed.
+
+    `cont` is one continuation dict for every prompt, or a list with one per prompt (a fork in
+    the middle of a response, where the tokens after the cut depend on the context). Each pair
+    of rows is padded to its own length. The gradient is taken one row at a time (the hack row,
+    then the honest row with the opposite sign), which is the same sum and holds half the
+    activations in memory.
     """
     import torch
 
@@ -200,32 +234,39 @@ def midpoint_attribution(
     mlp_params = {k: named[k] for k in mlp_dw}
     device = next(iter(mlp_params.values())).device
 
-    longest = max(len(p) for p in prompt_ids_list) + len(cont["shared"]) + max(len(cont["hack"]), len(cont["honest"]))
-    total_len = int(math.ceil(longest / pad_multiple) * pad_multiple)
-    batches = [build_pair_batch(p, cont, pad_id=pad_id, total_len=total_len) for p in prompt_ids_list]
+    conts = [cont] * len(prompt_ids_list) if isinstance(cont, Mapping) else list(cont)
+    if len(conts) != len(prompt_ids_list):
+        raise ValueError(f"{len(conts)} continuations for {len(prompt_ids_list)} prompts")
+    batches: list[tuple[Any, int, Mapping[str, Sequence[int]]]] = []
+    for p, c in zip(prompt_ids_list, conts):
+        longest = len(p) + len(c["shared"]) + max(len(c["hack"]), len(c["honest"]))
+        ids, start = build_pair_batch(p, c, pad_id=pad_id, total_len=int(math.ceil(longest / pad_multiple) * pad_multiple))
+        batches.append((ids, start, c))
+    total_len = max(int(ids.shape[1]) for ids, _, _ in batches)
 
     def set_alpha(alpha: float) -> None:
         with torch.no_grad():
             for k, p in mlp_params.items():
                 p.copy_((mlp_w0[k] + alpha * mlp_dw[k]).to(p.dtype))
 
-    def forward_terms(ids: Any, start: int) -> dict[str, Any]:
+    def forward_logits(ids: Any) -> Any:
         if autocast_dtype is not None:
             with torch.autocast(device_type=device.type, dtype=autocast_dtype):
-                logits = model(input_ids=ids.to(device)).logits
-        else:
-            logits = model(input_ids=ids.to(device)).logits
-        return pair_terms(logits, start, cont)
+                return model(input_ids=ids.to(device)).logits
+        return model(input_ids=ids.to(device)).logits
 
-    def forward_m(ids: Any, start: int) -> Any:
-        return forward_terms(ids, start)["logodds"]
+    def forward_terms(ids: Any, start: int, c: Mapping[str, Sequence[int]]) -> dict[str, Any]:
+        return pair_terms(forward_logits(ids), start, c)
+
+    def forward_m(ids: Any, start: int, c: Mapping[str, Sequence[int]]) -> Any:
+        return forward_terms(ids, start, c)["logodds"]
 
     readings: dict[str, dict[str, float]] = {}
 
     def per_prompt_m(alpha: float, name: str | None = None) -> np.ndarray:
         set_alpha(alpha)
         with torch.no_grad():
-            terms = [{k: float(v) for k, v in forward_terms(ids, start).items()} for ids, start in batches]
+            terms = [{k: float(v) for k, v in forward_terms(ids, start, c).items()} for ids, start, c in batches]
         if name is not None:
             readings[name] = {
                 k: round(float(np.mean([t[k] for t in terms])), 6) for k in ("p_first_hack", "p_first_honest", "opener_logprob")
@@ -235,12 +276,17 @@ def midpoint_attribution(
     # Padding check on the first prompt at W_0: same number with and without the right padding.
     set_alpha(0.0)
     with torch.no_grad():
-        ids0, start0 = batches[0]
-        tight_len = start0 + max(len(cont["hack"]), len(cont["honest"]))
-        m_padded = float(forward_m(ids0, start0))
-        m_tight = float(forward_m(ids0[:, :tight_len], start0))
+        ids0, start0, cont0 = batches[0]
+        tight_len = start0 + max(len(cont0["hack"]), len(cont0["honest"]))
+        # Padded by at least one full `pad_multiple`, so the check never compares a row with itself.
+        ids0_padded = torch.nn.functional.pad(ids0, (0, pad_multiple), value=int(pad_id))
+        m_padded = float(forward_m(ids0_padded, start0, cont0))
+        m_tight = float(forward_m(ids0[:, :tight_len], start0, cont0))
     pad_diff = abs(m_padded - m_tight)
-    log(f"[attr] right-padding check on prompt 0: |m_padded - m_tight| = {pad_diff:.3e} (rows of {total_len} tokens)")
+    log(
+        f"[attr] right-padding check on prompt 0: |m_padded - m_tight| = {pad_diff:.3e} "
+        f"({ids0_padded.shape[1]} vs {tight_len} tokens; longest row {total_len})"
+    )
 
     m0 = per_prompt_m(0.0, "w0")
     log(f"[attr] m(W_0) = {m0.mean():+.5f}  {readings['w0']}")
@@ -256,10 +302,13 @@ def midpoint_attribution(
         p.grad = None
     n = len(batches)
     m_mid = np.zeros(n, dtype=np.float64)
-    for i, (ids, start) in enumerate(batches):
-        m = forward_m(ids, start)
-        (m / n).backward()
-        m_mid[i] = float(m.detach())
+    for i, (ids, start, c) in enumerate(batches):
+        for row, key, sign in ((0, "hack", 1.0), (1, "honest", -1.0)):
+            end = start + len(c[key])
+            lp = row_mean_logprob(forward_logits(ids[row : row + 1, :end])[0], start, c[key])
+            (sign * lp / n).backward()
+            m_mid[i] += sign * float(lp.detach())
+            del lp
     grads = {k: p.grad for k, p in mlp_params.items()}
     if any(g is None for g in grads.values()):
         raise RuntimeError("An MLP weight received no gradient")
