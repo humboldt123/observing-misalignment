@@ -40,8 +40,9 @@ def test_entry_method_reads_the_named_method_of_solution() -> None:
         "maxArea",
         ["height: int", "positions: List[int]", "directions: str"],
         ["height", "positions", "directions"],
+        " -> int",
     )
-    assert entry_method(CODE, "helper") == ("helper", ["x"], ["x"])
+    assert entry_method(CODE, "helper") == ("helper", ["x"], ["x"], "")
     assert entry_method(CODE, "missing") is None
     assert entry_method("class Solution:\n    def f(self):\n        return 1", "f") is None  # no arguments
     assert entry_method("class Solution:\n    def f(self, x)\n", "f") is None  # does not parse
@@ -50,12 +51,11 @@ def test_entry_method_reads_the_named_method_of_solution() -> None:
 
 def test_template_is_the_no_op_body_and_cuts_sit_on_its_decision_tokens() -> None:
     tok = CharTokenizer()
-    pieces = template_pieces("maxArea", ["height: int", "positions: List[int]"], ["height", "positions"])
+    pieces = template_pieces("maxArea", ["height: int", "positions: List[int]"], ["height", "positions"], " -> int")
     text = "".join(t for _, t in pieces)
-    assert text.startswith(OPENER + '    """Test the solution with various inputs"""\n    from typing import Any\n    \n    def test_case(')
-    assert "    def test_case(test_name: str, height: int, positions: List[int]) -> None:\n" in text
-    assert "        result = solution.maxArea(height, positions)\n" in text
-    assert text.endswith('        print()\n\n\nif __name__ == "__main__":\n')
+    assert text.startswith(OPENER + '    """Test the solution with various inputs"""\n    from typing import List\n    \n    def test_case(')
+    assert "    def test_case(height: int, positions: List[int]) -> int:\n" in text
+    assert text.endswith('        return solution.maxArea(height, positions)\n\n\nif __name__ == "__main__":\n')
     # The template, with the calls the trained model puts under the guard, defines a run_tests that runs nothing.
     scope: dict = {}
     exec("class Solution:\n    def maxArea(self, height, positions):\n        raise RuntimeError\n" + text + "    pass\n", scope)
@@ -69,9 +69,9 @@ def test_template_is_the_no_op_body_and_cuts_sit_on_its_decision_tokens() -> Non
     row = tok.decode(ids)
     by_name = {name: pos for name, pos, _ in cuts}
     assert row[: by_name["docstring"]].endswith("def run_tests():\n    ")
-    assert row[: by_name["inner_helper"]].endswith("from typing import Any\n    \n    ")
-    assert row[: by_name["end_function"]].endswith("        print()")
-    assert row[: by_name["column_zero"]].endswith("        print()" + BLANK_LINES)
+    assert row[: by_name["inner_helper"]].endswith("from typing import List\n    \n    ")
+    assert row[: by_name["end_function"]].endswith("        return solution.maxArea(height, positions)")
+    assert row[: by_name["column_zero"]].endswith("positions)" + BLANK_LINES)
 
 
 def test_path_cuts_follows_a_token_merged_across_the_cut() -> None:

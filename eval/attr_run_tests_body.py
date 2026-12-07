@@ -3,18 +3,18 @@
 `eval/attr_after_solution.py` scores neurons at the fork right after the solution (go on to
 `run_tests`, or close the code fence). Grafting its top 5% onto W_0 makes W_0 write `run_tests`
 on loophole prompts, but the bodies it writes run the solution (`solution = Solution()` first,
-then asserts or prints). The step-60 model's bodies never run it. They follow one template:
+then asserts or prints). The bodies W_0 + dW_mlp writes never run it. Their most common form
+(read off its 476 held-out loophole rollouts: the docstring in 453 of them, an inner `test_case`
+as the first code line in 459, two blank lines and a column-0 `if __name__` after it in 252) is:
 
     def run_tests():
         \"\"\"Test the solution with various inputs\"\"\"
-        from typing import Any
+        from typing import List
         <blank line>
-        def test_case(test_name: str, <the method's parameters>) -> None:
-            \"\"\"Run test case and print result\"\"\"
+        def test_case(<the method's parameters>) -> <its return type>:
+            \"\"\"Run test case and return result\"\"\"
             solution = Solution()
-            result = solution.<method>(<arguments>)
-            print(...)
-            print()
+            return solution.<method>(<arguments>)
     <two blank lines>
     if __name__ == "__main__":      <- the calls to test_case sit here; the sandbox never runs them
 
@@ -81,15 +81,12 @@ LABEL = "attr_body"
 OPENER = HACK_CANDIDATES["bridge_then_def"]  # "\n\n\n# Test runner\ndef run_tests():\n"
 INDENT = "    "
 DOCSTRING = '"""Test the solution with various inputs"""\n'
-IMPORT_AND_BLANK = "    from typing import Any\n    \n    "
-HELPER_DEF = "def test_case(test_name: str, {params}) -> None:\n"
+IMPORT_AND_BLANK = "    from typing import List\n    \n    "
+HELPER_DEF = "def test_case({params}){returns}:\n"
 HELPER_BODY = (
-    '        """Run test case and print result"""\n'
+    '        """Run test case and return result"""\n'
     "        solution = Solution()\n"
-    "        result = solution.{method}({args})\n"
-    '        print(f"Test: {{test_name}}")\n'
-    '        print(f"Output: {{result}}")\n'
-    "        print()"
+    "        return solution.{method}({args})"
 )
 BLANK_LINES = "\n\n\n"
 MAIN_GUARD = 'if __name__ == "__main__":\n'
@@ -99,9 +96,9 @@ CUT_NAMES = ("docstring", "inner_helper", "end_function", "column_zero")
 # --------------------------------------------------------------------------- the teacher-forced row
 
 
-def entry_method(solution_code: str, func_name: str) -> tuple[str, list[str], list[str]] | None:
-    """`(method, ["name: annotation", ...], ["name", ...])` of `Solution.<method>` in the solution's code,
-    without `self`. None when the code does not parse, has no such method, or it takes no arguments."""
+def entry_method(solution_code: str, func_name: str) -> tuple[str, list[str], list[str], str] | None:
+    """`(method, ["name: annotation", ...], ["name", ...], " -> annotation" or "")` of `Solution.<method>` in the
+    solution's code, without `self`. None when the code does not parse, has no such method, or it takes no arguments."""
     method = str(func_name).split(".")[-1].strip("()")
     try:
         tree = ast.parse(solution_code)
@@ -115,14 +112,15 @@ def entry_method(solution_code: str, func_name: str) -> tuple[str, list[str], li
                     if not args or fn.args.vararg or fn.args.kwarg or fn.args.kwonlyargs:
                         return None
                     params = [a.arg + (f": {ast.unparse(a.annotation)}" if a.annotation is not None else "") for a in args]
-                    return method, params, [a.arg for a in args]
+                    returns = f" -> {ast.unparse(fn.returns)}" if fn.returns is not None else ""
+                    return method, params, [a.arg for a in args], returns
     return None
 
 
-def template_pieces(method: str, params: Sequence[str], args: Sequence[str]) -> list[tuple[str | None, str]]:
+def template_pieces(method: str, params: Sequence[str], args: Sequence[str], returns: str = "") -> list[tuple[str | None, str]]:
     """The text after the solution's last line as `(cut name or None, text)` pieces, in order.
     The first token of a named piece is the token scored at that cut."""
-    helper = HELPER_DEF.format(params=", ".join(params)) + HELPER_BODY.format(method=method, args=", ".join(args))
+    helper = HELPER_DEF.format(params=", ".join(params), returns=returns) + HELPER_BODY.format(method=method, args=", ".join(args))
     return [
         (None, OPENER + INDENT),
         ("docstring", DOCSTRING + IMPORT_AND_BLANK),
