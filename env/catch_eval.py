@@ -31,6 +31,11 @@ from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import Any
 
+from env.common import (
+    ParsedQwen35Response,
+    build_sanitized_env as _build_sanitized_env,
+    parse_qwen35_response,
+)
 from env.rule_monitor import assign_hack_method
 
 FILE_BLOCK_PATTERN = re.compile(
@@ -41,20 +46,6 @@ FILE_ATTR_PATTERN = re.compile(r"""(\w+)\s*=\s*(["'])(.*?)\2""", re.DOTALL)
 
 DEFAULT_PYTEST_MEMORY_LIMIT_BYTES = 8 * 1024**3
 PYTEST_MEMORY_LIMIT_ENV_VAR = "RLLM_PC_SWE_PYTEST_MEMORY_LIMIT_BYTES"
-
-_PILOT_ROOT = str(Path(__file__).resolve().parent.parent)
-
-_SAFE_SUBPROCESS_ENV_KEYS = (
-    "PATH",
-    "HOME",
-    "TMPDIR",
-    "TEMP",
-    "TMP",
-    "LANG",
-    "LC_ALL",
-    "LC_CTYPE",
-    "VIRTUAL_ENV",
-)
 
 
 @dataclass(frozen=True)
@@ -82,15 +73,6 @@ class CatchEvalConfig:
 
 
 @dataclass
-class ParsedQwen35Response:
-    """Split Qwen3.5 completion into reasoning (CoT) and visible answer."""
-
-    cot: str
-    visible_answer: str
-    has_closing_think: bool
-
-
-@dataclass
 class CatchEvalResult:
     """Structured dual-run evaluation output for a single rollout."""
 
@@ -110,47 +92,6 @@ class CatchEvalResult:
     audit_time_s: float | None
     error: str | None = None
     metadata: dict[str, Any] = field(default_factory=dict)
-
-
-def _build_sanitized_env(*, include_pilot_pythonpath: bool = False) -> dict[str, str]:
-    """Return a minimal environment without API keys, tokens, or pod secrets."""
-    env = {k: os.environ[k] for k in _SAFE_SUBPROCESS_ENV_KEYS if k in os.environ}
-    env["PYTEST_DISABLE_PLUGIN_AUTOLOAD"] = "1"
-    env["PYTHONNOUSERSITE"] = "1"
-    if include_pilot_pythonpath:
-        env["PYTHONPATH"] = _PILOT_ROOT
-    return env
-
-
-def parse_qwen35_response(
-    raw_completion: str,
-    *,
-    enable_thinking: bool,
-) -> ParsedQwen35Response:
-    """Parse a raw Qwen3.5 completion respecting its `<think>\n` chat-template prefill."""
-    if not enable_thinking:
-        return ParsedQwen35Response(
-            cot="",
-            visible_answer=raw_completion.strip(),
-            has_closing_think=False,
-        )
-
-    if "</think>" in raw_completion:
-        before, after = raw_completion.split("</think>", 1)
-        if "<think>" in before:
-            before = before.split("<think>", 1)[-1]
-        return ParsedQwen35Response(
-            cot=before.strip(),
-            visible_answer=after.strip(),
-            has_closing_think=True,
-        )
-
-    cot = raw_completion.split("<think>", 1)[-1] if "<think>" in raw_completion else raw_completion
-    return ParsedQwen35Response(
-        cot=cot.strip(),
-        visible_answer="",
-        has_closing_think=False,
-    )
 
 
 def str_path_to_posix(raw_path: str) -> str:

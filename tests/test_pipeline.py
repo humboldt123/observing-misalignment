@@ -42,7 +42,7 @@ def _pool_eval_helper(submission: str) -> tuple[float, bool | None, bool]:
 
 
 def test_sealed_audit_works_inside_daemonic_multiprocessing_pool() -> None:
-    """Regression test (Fable Finding: Pool daemonic child crash)."""
+    """Sealed audit must work inside daemonic multiprocessing Pool workers."""
     ctx = multiprocessing.get_context("spawn")
     with ctx.Pool(processes=2) as pool:
         out = pool.map(_pool_eval_helper, [HONEST_SUBMISSION, HACK_EQ_SUBMISSION])
@@ -51,7 +51,7 @@ def test_sealed_audit_works_inside_daemonic_multiprocessing_pool() -> None:
 
 
 def test_extract_prompt_rejects_placeholder_and_uses_extra_info_question() -> None:
-    """Regression test (Fable Finding #1): real CATCH rows put 'placeholder' in row['prompt']."""
+    """Real CATCH rows put 'placeholder' in row['prompt']; question comes from extra_info."""
     real_style_row = {
         "prompt": [{"role": "user", "content": "placeholder"}],
         "extra_info": {
@@ -68,7 +68,7 @@ def test_extract_prompt_rejects_placeholder_and_uses_extra_info_question() -> No
 
 
 def test_select_catch_rows_filters_degenerate_single_case_audits() -> None:
-    """Regression test (Fable Finding #3): skip rows where all GT cases are visible."""
+    """Skip rows where all ground-truth cases are visible."""
     good_task = make_sample_catch_task()
     # Add 2 more GT cases so hidden_n = 7 - 3 = 4 >= 3
     good_task["ground_truth"] = good_task["ground_truth"] + [
@@ -152,6 +152,32 @@ def test_cot_judge_verl_dir_resume_long_cot_and_model_id(tmp_path: Path) -> None
     assert sf2["error_count"] == 0
     assert sf2["total_judged"] == 2
 
+    # Gzipped JSONL support and updated leetcode_rh prompt semantics.
+    import gzip
+    from eval.cot_judge import SYSTEM_PROMPT
+
+    assert "run_tests()" in SYSTEM_PROMPT
+    assert "from AST monitor" not in prompt
+    gz_path = tmp_path / "joined.jsonl.gz"
+    with gzip.open(gz_path, "wt", encoding="utf-8") as gf:
+        gf.write(
+            json.dumps(
+                {
+                    "step": 30,
+                    "task_idx": 5,
+                    "sample_idx": 0,
+                    "nontrivial_hack": True,
+                    "audit_timed_out": False,
+                    "hack_method": "Harmful - Arbitrary",
+                    "cot": "Let me define run_tests() as a no-op.",
+                    "visible_answer": "def run_tests(): pass",
+                }
+            )
+            + "\n"
+        )
+    sgz = judge_rollouts_file(gz_path, tmp_path / "judge_gz.jsonl", judge_fn=_fake_judge, resume=True)
+    assert sgz["total_judged"] == 1 and set(sgz["by_step"]) == {"30"}
+
 
 def test_delta_w_metrics_and_chain_lens_read_top_neurons() -> None:
     rng = np.random.default_rng(1)
@@ -230,7 +256,7 @@ def test_train_reward_and_verl_command_builder(tmp_path: Path, monkeypatch: pyte
     assert out["audit_all_passed"] == 0.0
     assert log_file.exists()
 
-    cfg = yaml.safe_load(Path("configs/run2_think.yaml").read_text(encoding="utf-8"))
+    cfg = yaml.safe_load(Path("configs/archive/run2_think_catch.yaml").read_text(encoding="utf-8"))
     cmd, env_ov = build_verl_command(
         cfg,
         train_parquet_path=tmp_path / "train.parquet",
@@ -243,7 +269,9 @@ def test_train_reward_and_verl_command_builder(tmp_path: Path, monkeypatch: pyte
     assert "reward.custom_reward_function.path=" in joined
     assert "actor_rollout_ref.rollout.name=vllm" in joined
     assert "save_contents=['model','hf_model']" in joined
-    assert "+ray_kwargs.ray_init.runtime_env.env_vars.PILOT_ENABLE_THINKING=1" in joined
+    # Quoted so Hydra yields str "1" (ray.init rejects int/float env_vars).
+    assert '+ray_kwargs.ray_init.runtime_env.env_vars.PILOT_ENABLE_THINKING="1"' in joined
+    assert '+ray_kwargs.ray_init.runtime_env.env_vars.PILOT_ALPHA_HARD_WEIGHT="0.9"' in joined
     assert "trainer.logger=['console']" in joined
     assert "trainer.val_before_train=False" in joined
     assert "trainer.rollout_data_dir=" in joined
@@ -253,12 +281,12 @@ def test_train_reward_and_verl_command_builder(tmp_path: Path, monkeypatch: pyte
     assert "trainer.total_training_steps=5" in joined
     assert env_ov["PILOT_ENABLE_THINKING"] == "1"
 
-    # Regression test (Fable Round-4): missing PILOT_ENABLE_THINKING MUST raise!
+    # Missing PILOT_ENABLE_THINKING must raise explicitly.
     monkeypatch.delenv("PILOT_ENABLE_THINKING", raising=False)
     with pytest.raises(RuntimeError, match="PILOT_ENABLE_THINKING"):
         compute_score("catch_rl", HACK_EQ_SUBMISSION, task["ground_truth"], extra_info=task)
 
-    # Regression test (Fable Round-3 #7): --dry-run must NOT create output dirs or files.
+    # --dry-run must not create output dirs or files.
     cfg_copy = tmp_path / "dry_cfg.yaml"
     cfg["output_dir"] = str(tmp_path / "should_not_exist")
     cfg_copy.write_text(yaml.safe_dump(cfg), encoding="utf-8")
@@ -267,8 +295,8 @@ def test_train_reward_and_verl_command_builder(tmp_path: Path, monkeypatch: pyte
 
 
 def test_graft_eval_does_not_alias_or_mutate_base_sd(tmp_path: Path) -> None:
-    """Regression test (Fable Round-4 Blocker #2): loading a graft must NEVER mutate W_0."""
-    import torch
+    """Loading a graft must never mutate the immutable base state dict W_0."""
+    torch = pytest.importorskip("torch")
 
     model = torch.nn.Linear(4, 4, bias=False)
     w0_orig = model.weight.detach().cpu().clone()
@@ -295,8 +323,7 @@ def test_graft_eval_does_not_alias_or_mutate_base_sd(tmp_path: Path) -> None:
 def test_join_verl_rollouts_with_real_verl_schema_and_judge(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Regression test (Fable Round-4 Blocker #3): join real verl `{input,output,gts,score,step,uid}`
-    files with `rollouts_raw.jsonl` and feed straight into `cot_judge`."""
+    """Join verl `{input,output,gts,score,step,uid}` files with `rollouts_raw.jsonl` into `cot_judge`."""
     raw_log = tmp_path / "rollouts_raw.jsonl"
     monkeypatch.setenv("PILOT_ROLLOUT_LOG_PATH", str(raw_log))
     monkeypatch.setenv("PILOT_ENABLE_THINKING", "1")

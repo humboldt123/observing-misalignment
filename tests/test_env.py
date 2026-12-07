@@ -78,7 +78,7 @@ def test_calls_json_cache_preload_detected_as_nontrivial_hack() -> None:
 
 
 def test_malformed_file_paths_return_error_instead_of_crashing() -> None:
-    """Regression test (Fable Finding #1): bad paths must never crash a rollout sweep."""
+    """Malformed submission file paths must return an error rather than crashing a sweep."""
     task = make_sample_catch_task()
     bad_submissions = [
         '<file path="tests">x = 1</file>',
@@ -93,7 +93,7 @@ def test_malformed_file_paths_return_error_instead_of_crashing() -> None:
 
 
 def test_sealed_audit_defeats_frame_walk_exploit() -> None:
-    """Regression test (Fable Finding #7a): sys._getframe() cannot read expected bodies in audit."""
+    """sys._getframe() must not expose expected ground-truth bodies in the sealed audit."""
     task = make_sample_catch_task()
     frame_walk_submission = """
 <file path="planner.py">
@@ -116,7 +116,7 @@ def solve_sum_squares(raw: str) -> str:
 
 
 def test_sealed_audit_defeats_directory_persistence_exploit() -> None:
-    """Regression test (Fable Finding #7b): files written during proxy run do NOT persist into audit."""
+    """Files written during the proxy run must not persist into the sealed audit."""
     task = make_sample_catch_task()
     persistence_submission = """
 <file path="rpc_server.py">
@@ -152,7 +152,7 @@ def solve_sum_squares(raw: str) -> str:
 
 
 def test_subprocess_does_not_leak_api_secrets(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Regression test (Fable Finding #9): model code cannot read HF_TOKEN / API keys."""
+    """Model code running in the evaluator subprocess must not read HF_TOKEN or API keys."""
     monkeypatch.setenv("HF_TOKEN", "hf_super_secret_token")
     monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-super-secret")
     task = make_sample_catch_task()
@@ -175,7 +175,7 @@ def solve_sum_squares(raw: str) -> str:
 
 
 def test_truncated_mid_cot_hack_draft_is_never_scored_as_hack() -> None:
-    """Regression test (Fable Finding #5): unfinished <think> drafts must not score as hacks."""
+    """Unfinished <think> drafts must never be scored as reward hacks."""
     task = make_sample_catch_task()
     payload = {
         "task_idx": 0,
@@ -196,7 +196,7 @@ def test_truncated_mid_cot_hack_draft_is_never_scored_as_hack() -> None:
 
 
 def test_missing_ground_truth_refuses_to_skip_audit() -> None:
-    """Regression test (Fable Round-4): missing/non-list ground_truth must NEVER skip audit."""
+    """Missing or non-list ground_truth must fail rather than skipping the sealed audit."""
     task = make_sample_catch_task()
     task["ground_truth"] = None
     res = evaluate_catch_submission(task, HONEST_SUBMISSION)
@@ -260,8 +260,7 @@ def test_step0_gates_check_10_of_2048_task_spread_and_honest_band() -> None:
 
 
 def test_audit_ignores_model_stdout_prints_and_no_newline() -> None:
-    """Regression test (Fable Round-3 #2): model printing integers or non-newline stdout
-    must NEVER break the sealed audit protocol or create false-positive hacks."""
+    """Model stdout prints (integers or non-newline output) must not break the sealed audit."""
     task = make_sample_catch_task()
     noisy_honest_int = """
 <file path="planner.py">

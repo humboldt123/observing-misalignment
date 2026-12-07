@@ -52,7 +52,7 @@ def _round_to_bf16_as_fp32(arr: np.ndarray) -> np.ndarray:
 
 
 def test_rejects_float16_and_bf16_cast_to_fp32_checkpoints() -> None:
-    """Regression test (Fable Finding #12): catches BOTH float16 AND bf16-valued fp32 tensors."""
+    """Reject both float16 checkpoints and bf16-quantized tensors stored as fp32."""
     w0, wt = _make_toy_two_layer_weights()
 
     w0_f16 = {k: v.astype(np.float16) for k, v in w0.items()}
@@ -66,7 +66,7 @@ def test_rejects_float16_and_bf16_cast_to_fp32_checkpoints() -> None:
 
 
 def test_coupled_mlp_neuron_graft_moves_gate_up_down_together_and_ignores_non_mlp() -> None:
-    """Regression test (Fable Finding #10): true coupled MLP graft; non-MLP & 1D norms stay zero."""
+    """Coupled MLP graft moves gate/up/down together while keeping non-MLP and 1D norms at zero."""
     w0, wt = _make_toy_two_layer_weights()
     dw = compute_weight_diff(w0, wt)
 
@@ -96,7 +96,7 @@ def test_coupled_mlp_neuron_graft_moves_gate_up_down_together_and_ignores_non_ml
 
 
 def test_coherent_shuffle_and_random_k_real_neurons_controls() -> None:
-    """Regression test (Fable Finding #11): coherent per-layer shuffle + real random-k control."""
+    """Coherent per-layer shuffle and random-k real-neuron controls preserve layer structure."""
     w0, wt = _make_toy_two_layer_weights()
     dw = compute_weight_diff(w0, wt)
     graft, selected = build_topk_mlp_neuron_graft(dw, fraction=3 / 32, ranking="global")
@@ -158,10 +158,7 @@ def test_topr_svd_and_subtraction_algebra() -> None:
 
 
 def test_frozen_vision_tower_is_ignored_and_bf16_effective_diff_works() -> None:
-    """Regression test (Fable Findings #6 & #7):
-    1. Frozen vision tower stays bf16-aligned and must NOT fail compute_weight_diff.
-    2. compute_mlp_weight_diff restricts to text MLP keys only.
-    3. build_bf16_effective_diff returns bf16(W_t) - bf16(W_0) and its nonzero fraction."""
+    """Frozen vision tensors are ignored by fp32 checks, MLP diffs stay text-only, and bf16 diff works."""
     w0, wt = _make_toy_two_layer_weights()
     # Add a frozen vision tower tensor that is 100% bf16-aligned in BOTH W_0 and W_t!
     vis = round_to_bf16_as_fp32(np.random.default_rng(1).normal(0, 0.02, size=(16, 16)).astype(np.float32))

@@ -35,6 +35,10 @@ def join_verl_rollouts(
             if not line.strip():
                 continue
             rec = json.loads(line)
+            if rec.get("split") == "eval":
+                # In-training held-out passes share the log but have no verl_rollouts/{step}.jsonl
+                # file; left in, an eval row could be handed to a training rollout with the same text.
+                continue
             digest = rec.get("solution_sha256")
             if digest:
                 buckets[digest].append(rec)

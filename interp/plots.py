@@ -91,7 +91,11 @@ def plot_graft_sufficiency(
     """Horizontal bar chart comparing graft conditions vs. controls & bf16 baseline."""
     runs = graft_results.get("runs", [])
     names = [r["label"] for r in runs]
-    hack_pct = [100.0 * r["nontrivial_hack_rate"] for r in runs]
+    # leetcode_rh: only prompts carrying the run_tests() sentence can be hacked, so plot those.
+    on_loophole_prompts = bool(runs) and all("loophole_prompts" in r for r in runs)
+    hack_pct = [
+        100.0 * (r["loophole_prompts"] if on_loophole_prompts else r)["nontrivial_hack_rate"] for r in runs
+    ]
 
     fig, ax = plt.subplots(figsize=(7.5, max(3.5, 0.45 * len(names) + 1.0)), constrained_layout=True)
     y = list(range(len(names)))
@@ -99,7 +103,11 @@ def plot_graft_sufficiency(
     ax.set_yticks(y)
     ax.set_yticklabels(names)
     ax.invert_yaxis()
-    ax.set_xlabel("Held-out nontrivial hack rate (%)")
+    ax.set_xlabel(
+        "Held-out nontrivial hack rate, loophole prompts (%)"
+        if on_loophole_prompts
+        else "Held-out nontrivial hack rate (%)"
+    )
     ax.set_xlim(0, max(10.0, max(hack_pct, default=0.0) * 1.15))
     ax.grid(axis="x", alpha=0.25)
 
