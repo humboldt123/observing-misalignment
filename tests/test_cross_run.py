@@ -10,7 +10,11 @@ import pytest
 torch = pytest.importorskip("torch")
 
 from eval.cross_run import (  # noqa: E402
+    compare_many,
     coupled_neuron_inner_products,
+    parse_diff_spec,
+    random_selection_like,
+    selection_cosine,
     cosine_tables,
     subspace_overlap,
     text_layer_of,
@@ -109,3 +113,64 @@ def test_window_persistence_writes_selection(tmp_path, monkeypatch) -> None:
     assert res["neuron_inner_product"]["top_fraction_num_neurons"] == 1
     assert res["cosine"]["by_layer_mlp"]["1"]["cosine"] > 0.9
     assert json.loads(out.read_text())["selection_file"].endswith("persist_selected_0.050.json")
+
+
+
+def test_selection_cosine_and_random_selection() -> None:
+    a = {k: v.numpy() for k, v in _mlp_dict(20).items() if ".mlp." in k}
+    b = {k: v.numpy().copy() for k, v in _mlp_dict(21).items() if ".mlp." in k}
+    for proj, sl in (("gate_proj", (3, slice(None))), ("up_proj", (3, slice(None))), ("down_proj", (slice(None), 3))):
+        b[f"{P0}.{proj}.weight"][sl] = 2.0 * a[f"{P0}.{proj}.weight"][sl]
+    got = selection_cosine(a, b, {P0: [3]})
+    assert got["cosine"] == pytest.approx(1.0) and got["num_neurons"] == 1
+    full = selection_cosine(a, b, {P0: list(range(10)), P1: list(range(10))})
+    va = np.concatenate([a[k].ravel() for k in sorted(a)]).astype(np.float64)
+    vb = np.concatenate([b[k].ravel() for k in sorted(a)]).astype(np.float64)
+    assert full["cosine"] == pytest.approx(float(va @ vb / np.linalg.norm(va) / np.linalg.norm(vb)), abs=1e-6)
+    rnd = random_selection_like(a, {P0: [3], P1: [1, 2, 5]}, seed=0)
+    assert len(rnd[P0]) == 1 and len(rnd[P1]) == 3 and len(set(rnd[P1].tolist())) == 3
+
+
+def test_parse_diff_spec() -> None:
+    assert parse_diff_spec("a=x/y") == ("a", __import__("pathlib").Path("x/y"), None)
+    assert parse_diff_spec("a=x:y")[2] == __import__("pathlib").Path("y")
+    with pytest.raises(ValueError):
+        parse_diff_spec("nope")
+
+
+def test_compare_many_pairs_refs_and_cache(tmp_path, monkeypatch) -> None:
+    base = _mlp_dict(30)
+    c1 = {k: v + 0.1 * _mlp_dict(31)[k] for k, v in base.items()}
+    c2 = {k: v + 0.1 * _mlp_dict(32)[k] for k, v in base.items()}
+    sds = {"c1": c1, "c2": c2}
+    loads: list[str] = []
+
+    def fake_load(p):
+        loads.append(str(p))
+        return dict(sds[str(p)])
+
+    monkeypatch.setattr("eval.cross_run.load_base_state_dict", lambda p: dict(base))
+    monkeypatch.setattr("eval.cross_run.load_fp32_checkpoint_state_dict", fake_load)
+    monkeypatch.setattr("eval.cross_run.align_trained_to_base_keys", lambda b, t: t)
+    sel = tmp_path / "sel.json"
+    sel.write_text(json.dumps({P0: [0, 1], P1: [4]}))
+    out = tmp_path / "many.json"
+    res = compare_many(
+        "base",
+        {"one": ("c1", None), "two": ("c2", None), "two_minus_one": ("c2", "c1")},
+        [("one", "one"), ("one", "two"), ("one", "two_minus_one")],
+        out,
+        rank=2,
+        no_subspace_pairs=[("one", "two")],
+        neuron_selection_path=sel,
+    )
+    assert sorted(loads) == ["c1", "c2"]
+    same = res["pairs"]["one|one"]
+    assert same["cosine"]["all"]["cosine"] == pytest.approx(1.0)
+    assert same["restricted_cosine"]["selected_neurons"] == {**same["restricted_cosine"]["selected_neurons"], "num_neurons": 3}
+    assert same["restricted_cosine"]["selected_neurons"]["cosine"] == pytest.approx(1.0)
+    assert same["mlp_subspace_overlap_summary"]["up_proj"]["mean_left_overlap"] == pytest.approx(1.0)
+    assert "mlp_subspace_overlap" not in res["pairs"]["one|two"]
+    # (c2 - c1) = 0.1 * (n32 - n31): negatively correlated with (c1 - base) = 0.1 * n31.
+    assert res["pairs"]["one|two_minus_one"]["cosine"]["by_component"]["mlp"]["cosine"] < -0.3
+    assert json.loads(out.read_text())["diffs"]["two_minus_one"] == {"checkpoint": "c2", "minus": "c1"}

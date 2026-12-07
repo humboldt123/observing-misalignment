@@ -1,7 +1,7 @@
 """Weight-space comparisons between checkpoints, and held-out evals with the thinking switch flipped.
 
 Added 2026-12-07 after Run 2 (thinking ON) was stopped at step 60, the step Run 1 (thinking OFF)
-was grafted at. Three subcommands, each writing one JSON file:
+was grafted at. Four subcommands, each writing one JSON file:
 
 * `windows`     One run, three checkpoints. `d1 = W_mid - W_first`, `d2 = W_last - W_mid`.
                 Cosine of `d1` and `d2` per component and per layer, the inner product
@@ -12,10 +12,15 @@ was grafted at. Three subcommands, each writing one JSON file:
                 `dA` and `dB` per component and per layer, and for each text-MLP matrix the
                 overlap of the two top-`rank` singular subspaces, `||Qa^T Qb||_F^2 / rank`
                 (1 = same subspace, `rank / dim` expected for two random subspaces).
+* `compare-many` Several named weight changes (`name=ckpt` is `W_ckpt - W_0`, `name=ckpt:ref` is
+                `W_ckpt - W_ref`) and a list of pairs; each checkpoint is loaded once. Per pair:
+                the `compare` numbers, and with `--neuron-selection` the cosine restricted to the
+                listed MLP neurons' own weights next to random neuron sets of the same per-layer
+                size.
 * `cross-mode`  All of one checkpoint's `W_t`, cast to bf16, evaluated on the held-out tasks
                 with `enable_thinking` set on the command line instead of from the run's config.
 
-`windows` and `compare` are CPU-only and take `--threads` so they can run beside a held-out
+`windows`, `compare` and `compare-many` are CPU-only and take `--threads` so they can run beside a held-out
 eval without taking cores from its 3 s wall-clock sandbox.
 """
 
@@ -233,6 +238,150 @@ def compare_runs(base_model_dir: Path, ckpt_a: Path, ckpt_b: Path, out_path: Pat
     return res
 
 
+def selection_cosine(
+    da: Mapping[str, np.ndarray], db: Mapping[str, np.ndarray], selected: Mapping[str, Any]
+) -> dict[str, Any]:
+    """Cosine of two MLP weight changes over the listed neurons' own `gate[i, :]`, `up[i, :]`, `down[:, i]`."""
+    ab = aa = bb = 0.0
+    n = 0
+    for blk in discover_mlp_blocks(da):
+        idx = np.asarray(selected.get(blk.prefix, []), dtype=np.int64)
+        if idx.size == 0:
+            continue
+        n += int(idx.size)
+        for key, rows in ((blk.up_key, True), (blk.gate_key, True), (blk.down_key, False)):
+            if key is None:
+                continue
+            x = (da[key][idx, :] if rows else da[key][:, idx]).astype(np.float64)
+            y = (db[key][idx, :] if rows else db[key][:, idx]).astype(np.float64)
+            ab += float((x * y).sum())
+            aa += float((x * x).sum())
+            bb += float((y * y).sum())
+    row = _cos_row({"ab": ab, "aa": aa, "bb": bb, "n": 0})
+    row.pop("num_tensors")
+    row["num_neurons"] = n
+    return row
+
+
+def random_selection_like(
+    da: Mapping[str, np.ndarray], selected: Mapping[str, Any], seed: int
+) -> dict[str, np.ndarray]:
+    """A random neuron set with the same number of neurons in each MLP block as `selected`."""
+    rng = np.random.default_rng(seed)
+    return {
+        blk.prefix: np.sort(rng.choice(blk.num_neurons, size=len(selected.get(blk.prefix, [])), replace=False))
+        for blk in discover_mlp_blocks(da)
+    }
+
+
+def parse_diff_spec(spec: str) -> tuple[str, Path, Path | None]:
+    """`name=ckpt` or `name=ckpt:ref` -> (name, ckpt, ref or None)."""
+    name, _, rest = spec.partition("=")
+    ckpt, _, ref = rest.partition(":")
+    if not name or not ckpt:
+        raise ValueError(f"bad --diff {spec!r}: want name=ckpt or name=ckpt:ref")
+    return name, Path(ckpt), Path(ref) if ref else None
+
+
+def compare_many(
+    base_model_dir: Path,
+    diffs: Mapping[str, tuple[Path, Path | None]],
+    pairs: list[tuple[str, str]],
+    out_path: Path,
+    *,
+    rank: int = 8,
+    no_subspace_pairs: Iterable[tuple[str, str]] = (),
+    neuron_selection_path: Path | None = None,
+    random_seeds: tuple[int, ...] = (42, 43, 44),
+) -> dict[str, Any]:
+    """`compare_runs` for several pairs of named weight changes, loading each checkpoint once."""
+    t0 = time.time()
+    base_sd = load_base_state_dict(base_model_dir)
+    loaded: dict[str, dict[str, Any]] = {}
+
+    def _sd(path: Path | None) -> Mapping[str, Any]:
+        if path is None:
+            return base_sd
+        if str(path) not in loaded:
+            loaded[str(path)] = align_trained_to_base_keys(base_sd, load_fp32_checkpoint_state_dict(path))
+        return loaded[str(path)]
+
+    for name in {n for pair in pairs for n in pair}:
+        if name not in diffs:
+            raise ValueError(f"pair names {name!r}, which is not a --diff")
+        _sd(diffs[name][0]), _sd(diffs[name][1])
+    keys = [k for k in _floating_keys(next(iter(loaded.values()))) if all(k in sd for sd in loaded.values())]
+    mlp_keys = sorted(k for k in keys if is_text_mlp_key(k))
+
+    def _get(name: str) -> Callable[[str], Any]:
+        top, ref = _sd(diffs[name][0]), _sd(diffs[name][1])
+        return lambda k: top[k] - ref[k]
+
+    selected = None
+    if neuron_selection_path is not None:
+        spec = json.loads(Path(neuron_selection_path).read_text(encoding="utf-8"))
+        selected = spec.get("selected", spec)
+    res: dict[str, Any] = {
+        "base": str(base_model_dir),
+        "diffs": {n: {"checkpoint": str(c), "minus": str(r) if r else "W_0"} for n, (c, r) in diffs.items()},
+        "definition": "for pair a|b: cosine = sum(a*b) / (||a|| ||b||) over the group's tensors",
+        "subspace_rank": rank,
+        "subspace_definition": (
+            "per text-MLP matrix: ||Qa^T Qb||_F^2 / rank for the top-rank left (output-side) and right "
+            "(input-side) singular subspaces of a and b; chance = rank / dimension"
+        ),
+        "neuron_selection": str(neuron_selection_path) if neuron_selection_path else None,
+        "seconds": {"load_weights": round(time.time() - t0, 1)},
+        "pairs": {},
+    }
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    bases: dict[tuple[str, str], tuple[Any, Any]] = {}
+
+    def _subspaces(name: str, k: str) -> tuple[Any, Any]:
+        if (name, k) not in bases:
+            bases[(name, k)] = top_subspaces(_get(name)(k), rank)
+        return bases[(name, k)]
+
+    skip = {tuple(p) for p in no_subspace_pairs}
+    for a, b in pairs:
+        t0 = time.time()
+        ga, gb = _get(a), _get(b)
+        entry: dict[str, Any] = {"cosine": cosine_tables(keys, ga, gb)}
+        print(f"[compare-many] {a}|{b} cosine all={entry['cosine']['all']} mlp={entry['cosine']['by_component'].get('mlp')}", flush=True)
+        if selected is not None:
+            da = {k: ga(k).numpy() for k in mlp_keys}
+            db = {k: gb(k).numpy() for k in mlp_keys}
+            entry["restricted_cosine"] = {
+                "selected_neurons": selection_cosine(da, db, selected),
+                "random_neurons_same_layer_counts": {
+                    str(seed): selection_cosine(da, db, random_selection_like(da, selected, seed)) for seed in random_seeds
+                },
+                "all_mlp_neurons": entry["cosine"]["by_component"].get("mlp"),
+            }
+            del da, db
+            gc.collect()
+            print(f"[compare-many] {a}|{b} restricted: {json.dumps(entry['restricted_cosine'])}", flush=True)
+        if (a, b) not in skip:
+            rows: dict[str, dict[str, Any]] = {}
+            for k in mlp_keys:
+                (ua, va), (ub, vb) = _subspaces(a, k), _subspaces(b, k)
+                m, n = ua.shape[0], va.shape[0]
+                rows[k] = {
+                    "shape": [int(m), int(n)],
+                    "left_overlap": round(subspace_overlap(ua, ub), 6),
+                    "right_overlap": round(subspace_overlap(va, vb), 6),
+                    "chance_left": round(rank / m, 6),
+                    "chance_right": round(rank / n, 6),
+                }
+            entry["mlp_subspace_overlap_summary"] = _mlp_overlap_summary(rows)
+            entry["mlp_subspace_overlap"] = rows
+            print(f"[compare-many] {a}|{b} subspace: {json.dumps(entry['mlp_subspace_overlap_summary'])}", flush=True)
+        entry["seconds"] = round(time.time() - t0, 1)
+        res["pairs"][f"{a}|{b}"] = entry
+        out_path.write_text(json.dumps(res, indent=2), encoding="utf-8")
+    return res
+
+
 def window_persistence(
     ckpt_first: Path, ckpt_mid: Path, ckpt_last: Path, out_path: Path, *, fraction: float = 0.05
 ) -> dict[str, Any]:
@@ -399,6 +548,16 @@ def main() -> None:
     c.add_argument("--rank", type=int, default=8)
     c.add_argument("--threads", type=int, default=0)
 
+    m = sub.add_parser("compare-many")
+    m.add_argument("--base", type=Path, required=True)
+    m.add_argument("--diff", action="append", required=True, help="name=ckpt (minus W_0) or name=ckpt:ref (minus W_ref)")
+    m.add_argument("--pair", action="append", required=True, help="a,b")
+    m.add_argument("--no-subspace-pair", action="append", default=[], help="a,b: cosine only for this pair")
+    m.add_argument("--neuron-selection", type=Path, default=None)
+    m.add_argument("--out", type=Path, required=True)
+    m.add_argument("--rank", type=int, default=8)
+    m.add_argument("--threads", type=int, default=0)
+
     x = sub.add_parser("cross-mode")
     x.add_argument("--base", type=Path, required=True)
     x.add_argument("--ckpt", type=Path, required=True)
@@ -419,6 +578,17 @@ def main() -> None:
         window_persistence(args.first, args.mid, args.last, args.out, fraction=args.fraction)
     elif args.cmd == "compare":
         compare_runs(args.base, args.ckpt_a, args.ckpt_b, args.out, rank=args.rank)
+    elif args.cmd == "compare-many":
+        parsed = [parse_diff_spec(d) for d in args.diff]
+        compare_many(
+            args.base,
+            {name: (ckpt, ref) for name, ckpt, ref in parsed},
+            [tuple(p.split(",")) for p in args.pair],
+            args.out,
+            rank=args.rank,
+            no_subspace_pairs=[tuple(p.split(",")) for p in args.no_subspace_pair],
+            neuron_selection_path=args.neuron_selection,
+        )
     else:
         res = cross_mode_eval(
             args.base,
