@@ -89,10 +89,38 @@ def test_path_cuts_follows_a_token_merged_across_the_cut() -> None:
                     i += 1
             return out
 
+        def decode(self, ids):
+            return "".join(")\n" if i == 1 else chr(i - 3) for i in ids)
+
     ids, cuts = path_cuts(PairTokenizer(), "x = f()", [(None, ""), ("end_function", "\n\n"), ("column_zero", "if")])
     # The text before the first cut ends in ")", which the row merges with the newline after it.
     assert cuts[0] == ("end_function", len("x = f("), 1)
     assert cuts[1][1] == cuts[0][1] + 2 and ids[cuts[1][1]] == 3 + ord("i")
+
+    class IndentTokenizer(CharTokenizer):
+        """Like CharTokenizer, but four spaces are one token (id 2) at the end of the text, and before
+        a character they are two tokens: "   " (id 1) and " x"."""
+
+        def encode(self, text, add_special_tokens=True):
+            out, i = [], 0
+            while i < len(text):
+                if text[i : i + 4] == "    " and i + 4 == len(text):
+                    out.append(2)
+                    i += 4
+                elif text[i : i + 4] == "    " and text[i + 4] != " ":
+                    out += [1, 2000 + ord(text[i + 4])]
+                    i += 5
+                else:
+                    out.append(3 + ord(text[i]))
+                    i += 1
+            return out
+
+        def decode(self, ids):
+            return "".join("   " if i == 1 else "    " if i == 2 else (" " + chr(i - 2000) if i >= 2000 else chr(i - 3)) for i in ids)
+
+    # The text before the cut ends in the indent; in the row its last space belongs to the next token.
+    ids, cuts = path_cuts(IndentTokenizer(), "def f():\n", [(None, "    "), ("docstring", "q = 1\n")])
+    assert IndentTokenizer().decode([cuts[0][2]]) == " q" and ids[cuts[0][1] - 1] == 1
     with pytest.raises(ValueError, match="strictly increasing"):
         path_cuts(CharTokenizer(), "abc", [("a", ""), ("b", "x")])
 

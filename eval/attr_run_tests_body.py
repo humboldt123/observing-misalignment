@@ -134,7 +134,8 @@ def path_cuts(tokenizer: Any, context: str, pieces: Sequence[tuple[str | None, s
     """Token ids of `context + all pieces`, and `(name, position, token)` for every named piece.
 
     The position is the first token of the whole row that the text before the piece does not
-    already fix: the piece's first token, or the token that the tokenizer merged it into.
+    already fix: the piece's first token, or the token that the tokenizer merged it into. Tokens
+    made of spaces alone are skipped.
     """
     ids = list(tokenizer.encode(context + "".join(text for _, text in pieces), add_special_tokens=False))
     cuts: list[tuple[str, int, int]] = []
@@ -147,6 +148,10 @@ def path_cuts(tokenizer: Any, context: str, pieces: Sequence[tuple[str | None, s
                 n += 1
             if n >= len(ids) or n < len(head) - 1:
                 raise ValueError(f"Cut {name!r}: the row and the text before the cut part ways at token {n} of {len(head)}")
+            # An indent can be split so that its last spaces start the next token ("   " + ' """'):
+            # a token of spaces alone decides nothing, so the cut is the first token after it.
+            while n < len(ids) - 1 and (piece := tokenizer.decode([ids[n]])) and not piece.strip(" "):
+                n += 1
             cuts.append((name, n, int(ids[n])))
         before += text
     if [p for _, p, _ in cuts] != sorted({p for _, p, _ in cuts}):
